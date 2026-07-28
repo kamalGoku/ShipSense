@@ -351,10 +351,13 @@ small {
 .stat-value {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: var(--text-2xl);
+  font-size: clamp(1rem, 2vw, var(--text-2xl));
   font-weight: 600;
   line-height: 1.2;
   color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stat-card.positive .stat-value { color: var(--success); }
@@ -369,7 +372,7 @@ small {
 
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   gap: var(--space-3);
 }
 

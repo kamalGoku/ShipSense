@@ -162,6 +162,8 @@ def auto_assign_couriers(email: str, password: str,
 
             if dry_run:
                 _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
+                if channel_name == config.AMAZON_CHANNEL_NAME:
+                    _generate_and_download_invoice(token, order_id, o.get("channel_order_id", order_id), dry_run=True)
                 _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
                 awb_assigned = True  # Mock success
                 break
@@ -195,6 +197,8 @@ def auto_assign_couriers(email: str, password: str,
                 if awb:
                     logger.info(f"✅ Successfully assigned {chosen_name}. AWB: {awb}")
                     _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id))
+                    if channel_name == config.AMAZON_CHANNEL_NAME:
+                        _generate_and_download_invoice(token, order_id, o.get("channel_order_id", order_id), dry_run=False)
                     _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run)
                     awb_assigned = True
                     break
@@ -277,6 +281,71 @@ def _generate_and_download_label(token: str, shipment_id: int, amazon_order_id: 
             return None
     except Exception as e:
         logger.error(f"❌ Error downloading label: {str(e)}")
+        return None
+
+
+
+def _generate_and_download_invoice(token: str, order_id: int, amazon_order_id: str, dry_run: bool = False) -> str | None:
+    """
+    Calls Shiprocket API to generate an invoice and downloads it locally.
+    Returns the downloaded file path on success, None on failure.
+    In dry-run mode, returns the path that would have been written.
+    """
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    logger.debug(f"📄 Generating invoice for Order {amazon_order_id}..." + (" (dry-run)" if dry_run else ""))
+
+    if dry_run:
+        date_str = datetime.now().strftime("%d-%m-%Y")
+        would_path = os.path.join(LABEL_DIR, date_str, f"{amazon_order_id}_invoice.pdf")
+        logger.debug(f"📥 Would download invoice into {would_path} (dry-run)")
+        return would_path
+
+    # 1. Generate Invoice
+    payload = {"ids": [order_id]}
+    try:
+        resp = requests.post(
+            f"{API_BASE}/external/orders/print/invoice",
+            headers=headers,
+            json=payload,
+            timeout=60
+        )
+    except requests.exceptions.RequestException as e:
+        logger.error(f"❌ Invoice generation request failed: {e}")
+        return None
+
+    if resp.status_code != 200:
+        logger.error(f"❌ Invoice generation failed ({_safe_error_snippet(resp)})")
+        return None
+
+    invoice_url = resp.json().get("invoice_url")
+    if not invoice_url:
+        logger.error(f"❌ No invoice_url in response for {amazon_order_id}")
+        return None
+
+    logger.debug(f"📥 Downloading invoice from: {invoice_url}")
+
+    # 2. Download File
+    try:
+        file_resp = requests.get(invoice_url, timeout=30)
+        if file_resp.status_code == 200:
+            # Create date-based subdirectory: labels/DD-MM-YYYY
+            date_str = datetime.now().strftime("%d-%m-%Y")
+            target_folder = os.path.join(LABEL_DIR, date_str)
+
+            if not os.path.exists(target_folder):
+                os.makedirs(target_folder)
+
+            file_path = os.path.join(target_folder, f"{amazon_order_id}_invoice.pdf")
+            with open(file_path, "wb") as f:
+                f.write(file_resp.content)
+            logger.info(f"✅ Invoice saved to: {file_path}")
+            return file_path
+        else:
+            logger.error(f"❌ Failed to download invoice file: {file_resp.status_code}")
+            return None
+    except Exception as e:
+        logger.error(f"❌ Error downloading invoice: {str(e)}")
         return None
 
 
@@ -490,4 +559,15 @@ def download_label_for_specific_order(email: str, password: str, shiprocket_orde
         return False
 
     label_path = _generate_and_download_label(token, sid, amazon_order_id, dry_run)
+    
+    # Download the invoice too, but only for Amazon orders as requested
+    # WooCommerce orders might use a string like "LIRIYA_9441" which would crash int()
+    try:
+        sr_id_int = int(shiprocket_order_id)
+        # If it's a valid integer, and not a Liriya/WooCommerce order
+        if "LIRIYA" not in str(amazon_order_id):
+            _generate_and_download_invoice(token, sr_id_int, amazon_order_id, dry_run)
+    except ValueError:
+        pass
+    
     return label_path is not None

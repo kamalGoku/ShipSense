@@ -14,3 +14,5 @@ server/dashboard_data.json
 *.db
 .DS_Store
 product_costs.*
+.sync.lock
+orders_report.csv
