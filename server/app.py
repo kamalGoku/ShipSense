@@ -341,6 +341,7 @@ async def get_pending_orders_api():
             "date": o.get("created_at"),
             "items": o.get("items_unshipped"),
             "gateway": "Amazon",
+            "order_type": "COD" if o.get("cod") == 1 else "Prepaid",
         })
 
     # Fetch WooCommerce payment gateways and items from orders DB cache
@@ -369,13 +370,30 @@ async def get_pending_orders_api():
     for o in sr_woo_orders or []:
         woo_id = str(o.get("channel_order_id") or o.get("id"))
         extra_data = woo_extra.get(woo_id, {})
+        
+        items_count = extra_data.get("items")
+        if not items_count or items_count == "N/A":
+            items_count = str(o.get("product_quantity", "N/A"))
+            
+        gateway = extra_data.get("gateway")
+        if not gateway or gateway == "WooCommerce":
+            method_title = o.get("others", {}).get("method_title")
+            payment_method = o.get("payment_method", "").upper()
+            if method_title:
+                gateway = method_title
+            elif payment_method:
+                gateway = payment_method
+            else:
+                gateway = "WooCommerce"
+
         pending.append({
             "source": config.WOO_PLATFORM_KEY,
             "order_id": woo_id,
             "status": o.get("status"),
             "date": o.get("created_at"),
-            "items": extra_data.get("items", "N/A"),
-            "gateway": extra_data.get("gateway", "WooCommerce"),
+            "items": items_count,
+            "gateway": gateway,
+            "order_type": "COD" if o.get("cod") == 1 else "Prepaid",
         })
 
     # Sort by date descending using a tolerant parser (dates arrive in mixed formats)

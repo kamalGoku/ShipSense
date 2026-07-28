@@ -276,7 +276,7 @@ async function fetchPendingOrders() {
     if (!tbody) return;
 
     try {
-        renderSkeletonRows(tbody, 7);
+        renderSkeletonRows(tbody, 8);
 
         const res = await fetch('/api/pending-orders', { headers: apiHeaders() });
         const data = await res.json();
@@ -288,7 +288,7 @@ async function fetchPendingOrders() {
 
         tbody.innerHTML = '';
         if (orders.length === 0) {
-            renderEmptyState(tbody, 7, 'No pending orders', 'All orders are shipped. Refresh to check again.');
+            renderEmptyState(tbody, 8, 'No pending orders', 'All orders are shipped. Refresh to check again.');
             const allCb = document.getElementById('selectAllPending');
             if (allCb) allCb.checked = false;
             updateSyncButtonState();
@@ -313,6 +313,7 @@ async function fetchPendingOrders() {
                 <td>${escapeHtml(dateStr)}</td>
                 <td><span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status || '-')}</span></td>
                 <td><span class="badge badge-info">${escapeHtml(order.gateway || '-')}</span></td>
+                <td><span class="badge ${order.order_type === 'COD' ? 'badge-warning' : 'badge-success'}">${escapeHtml(order.order_type || '-')}</span></td>
                 <td>${escapeHtml(order.items != null ? order.items : '-')}</td>
             `;
             // Set the checkbox value via the property so untrusted IDs can't
@@ -328,7 +329,7 @@ async function fetchPendingOrders() {
 
     } catch (e) {
         console.error('Failed to fetch pending orders', e);
-        renderEmptyState(tbody, 7, 'Error loading pending orders', 'Check the server connection and try again.');
+        renderEmptyState(tbody, 8, 'Error loading pending orders', 'Check the server connection and try again.');
     }
 }
 

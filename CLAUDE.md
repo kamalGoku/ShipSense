@@ -82,6 +82,7 @@ python print_tool.py list
 - **Multi-location AWB extraction**: Shiprocket responses are inconsistent across order states; AWB is extracted from three fallback fields (`awb_code`, `shipments[].awb`, `awb_data.awb_code`).
 - **Printer auto-discovery**: `print_tool.py` identifies the Epson L3250 by MAC address (`e0:bb:9e:83:1a:02`), pings `192.168.29.0/24` via `fping`, reads the ARP table, and updates CUPS when the DHCP IP changes.
 - **Auto-Archiving of Printed Labels**: To prevent duplicate printing when `sync_state.json` is cleared or corrupted, successfully printed labels (PDF and PNG) are immediately moved to a `labels/DD-MM-YYYY/printed/` subfolder.
+- **Pending Orders Enrichment**: The `/api/pending-orders` endpoint enriches WooCommerce orders with payment gateway (e.g. "Cash on delivery", "CCAvenue", "phonepe"), order type (COD/Prepaid via Shiprocket's `cod` flag), and item counts. It first checks the local `orders_data.db` cache and falls back to Shiprocket API fields (`others.method_title`, `payment_method`, `product_quantity`) for orders not yet synced.
 - **Centralized Logging**: `logger.py` provides operational logs to console and rotating `logs/agent.log` (10MB max, 5 backups). Prevents duplicate handlers during Uvicorn hot-reloads. Standard `print()` is only retained for structured CLI tables.
 
 ### API Endpoints

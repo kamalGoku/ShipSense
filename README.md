@@ -67,7 +67,7 @@ pip install -r requirements.txt
 
 ### 0. The Web UI Dashboard (New!)
 We have introduced a beautiful, glassmorphic FastAPI dashboard containing two main sections:
-- **Fulfillment Operations (`/shipments`)**: Allows running automated syncs, custom WooCommerce syncs, and manual prints right from the GUI. Displays real-time pending orders from Amazon and WooCommerce.
+- **Fulfillment Operations (`/shipments`)**: Allows running automated syncs, custom WooCommerce syncs, and manual prints right from the GUI. Displays real-time pending orders from Amazon and WooCommerce with payment method, order type (COD/Prepaid), and item counts.
 - **Business Revenue Dashboard (`/revenue`)**: Integrates and charts revenue, exact Amazon fees, payment gateway commissions, freight costs from Shiprocket invoices, and exact net margins (including COGS recovery for full refunds and cancellation fee tracking).
 - **Run Sync on Demand**: Trigger dashboard calculations dynamically from the browser via Server-Sent Events.
 
