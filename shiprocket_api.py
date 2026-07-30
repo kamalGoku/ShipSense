@@ -53,6 +53,150 @@ def _shiprocket_get(path_or_url: str, token: str, params: dict | None = None,
     return resp
 
 
+def _courier_float(courier: dict, *keys) -> float | None:
+    """First parseable positive-or-zero float among `keys`, else None.
+
+    Shiprocket returns numbers as either JSON numbers or strings depending on
+    the field and the account, and omits fields it has no quote for.
+    """
+    for key in keys:
+        value = courier.get(key)
+        if value is None or value == "":
+            continue
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return None
+
+
+def _selection_cost(courier: dict, is_cod: bool) -> float | None:
+    """Comparable cost for one serviceable courier, or None if it gave no rate.
+
+    Forward freight plus, for COD orders, the RTO charge scaled by
+    config.RTO_RISK_WEIGHT_COD. A courier that quotes no freight charge is not
+    comparable and is ranked last rather than treated as free.
+    """
+    freight = _courier_float(courier, "freight_charge", "rate")
+    if freight is None:
+        return None
+
+    cost = freight
+    if is_cod and config.RTO_RISK_WEIGHT_COD > 0:
+        rto = _courier_float(courier, "rto_charges", "rto_charge")
+        if rto is not None:
+            cost += rto * config.RTO_RISK_WEIGHT_COD
+    return cost
+
+
+def _is_cod_order(order: dict) -> bool:
+    """True if this Shiprocket order is Cash on Delivery.
+
+    Shiprocket reports COD as 1/0, "1"/"0", or true/false across endpoints.
+    """
+    for key in ("cod", "is_cod", "payment_method"):
+        value = order.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return int(value) == 1
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "cod"):
+            return True
+        if text in ("0", "false", "no", "prepaid"):
+            return False
+    return False
+
+
+def rank_couriers(available: list, is_cod: bool = False,
+                  strategy: str | None = None) -> list[dict]:
+    """Rank serviceable couriers, restricted to config.COURIER_PREFERENCE.
+
+    Candidates are always filtered to the preferred list first, so this never
+    assigns a courier the seller has not approved -- it only reorders within
+    that set. Returns a list of dicts:
+
+        {"name", "id", "cost", "freight", "rto", "etd", "preference_rank"}
+
+    With strategy "cheapest", couriers are ordered by comparable cost ascending
+    (ties and unquoted couriers falling back to COURIER_PREFERENCE order).
+    With "preference", strict COURIER_PREFERENCE order is kept.
+
+    Matching against COURIER_PREFERENCE is case-insensitive and whitespace
+    tolerant, but otherwise exact: substring matching would let "Delhivery
+    Surface" also match "Delhivery Air".
+    """
+    strategy = (strategy or config.COURIER_SELECTION_STRATEGY or "cheapest").lower()
+
+    preference_rank = {
+        name.strip().lower(): index
+        for index, name in enumerate(config.COURIER_PREFERENCE)
+    }
+
+    candidates = []
+    for courier in available:
+        raw_name = courier.get("courier_name")
+        if not raw_name:
+            continue
+        rank = preference_rank.get(str(raw_name).strip().lower())
+        if rank is None:
+            continue  # not an approved courier
+
+        courier_id = courier.get("courier_company_id") or courier.get("id")
+        if courier_id is None:
+            continue
+
+        candidates.append({
+            "name": raw_name,
+            "id": courier_id,
+            "cost": _selection_cost(courier, is_cod),
+            "freight": _courier_float(courier, "freight_charge", "rate"),
+            "rto": _courier_float(courier, "rto_charges", "rto_charge"),
+            "etd": courier.get("etd"),
+            "preference_rank": rank,
+        })
+
+    if strategy == "cheapest":
+        # Unquoted couriers (cost None) sort last but stay usable as fallbacks.
+        candidates.sort(key=lambda c: (
+            c["cost"] is None,
+            c["cost"] if c["cost"] is not None else 0.0,
+            c["preference_rank"],
+        ))
+    else:
+        candidates.sort(key=lambda c: c["preference_rank"])
+
+    return candidates
+
+
+def _log_courier_choice(order_id, ranked: list[dict], is_cod: bool) -> None:
+    """Log the ranking and what choosing the cheapest saves versus preference."""
+    if not ranked:
+        return
+
+    payment = "COD" if is_cod else "Prepaid"
+    summary = ", ".join(
+        f"{c['name']}=" + (f"₹{c['freight']:.2f}" if c["freight"] is not None else "n/a")
+        for c in ranked
+    )
+    logger.info(f"   💰 {payment} rates for {order_id}: {summary}")
+
+    chosen = ranked[0]
+    by_preference = min(ranked, key=lambda c: c["preference_rank"])
+    if (chosen["name"] != by_preference["name"]
+            and chosen["cost"] is not None and by_preference["cost"] is not None):
+        saving = by_preference["cost"] - chosen["cost"]
+        if saving > 0:
+            logger.info(
+                f"   📉 Choosing {chosen['name']} over preferred "
+                f"{by_preference['name']}: saves ₹{saving:.2f}"
+            )
+
+
 def fetch_shiprocket_orders(email: str, password: str) -> List[Dict]:
     """
     Authenticate with Shiprocket API and fetch orders with AWB data.
@@ -145,19 +289,22 @@ def auto_assign_couriers(email: str, password: str,
 
         available = serv_resp.json().get("data", {}).get("available_courier_companies", [])
 
-        # Build mapping of available couriers
-        available_names = {c.get("courier_name"): c.get("courier_company_id") for c in available}
+        # The serviceability payload already carries each courier's quoted rates,
+        # so ranking by cost needs no extra API call. Candidates are restricted
+        # to config.COURIER_PREFERENCE either way.
+        is_cod = _is_cod_order(o)
+        ranked = rank_couriers(available, is_cod=is_cod)
 
-        # Select best couriers based on preference
-        valid_preferences = [p for p in config.COURIER_PREFERENCE if p in available_names]
-
-        if not valid_preferences:
+        if not ranked:
             logger.warning(f"⚠️  None of the preferred couriers are available for {order_id}. Skipping.")
             continue
 
+        _log_courier_choice(o.get("channel_order_id", order_id), ranked, is_cod)
+
         awb_assigned = False
-        for chosen_name in valid_preferences:
-            chosen_id = available_names[chosen_name]
+        for candidate in ranked:
+            chosen_name = candidate["name"]
+            chosen_id = candidate["id"]
             logger.debug(f"✨ Attempting {chosen_name} (ID: {chosen_id})..." + ("" if not dry_run else " (dry-run)"))
 
             if dry_run:
@@ -214,6 +361,184 @@ def auto_assign_couriers(email: str, password: str,
             logger.error(f"❌ All preferred couriers failed for {order_id}.")
 
     return True
+
+
+# ──────────────────────────────────────────────────
+# Shipment tracking / RTO detection
+# ──────────────────────────────────────────────────
+
+# Substrings that mark a shipment as returning to origin. Matched
+# case-insensitively against the courier's status text, which is free-form and
+# varies per courier, so this is deliberately broad.
+RTO_STATUS_MARKERS = (
+    "rto",
+    "return to origin",
+    "returned",
+    "undelivered",
+    "refused",
+    "canceled by customer",
+    "cancelled by customer",
+)
+
+# Statuses that mean the parcel reached the customer. Checked BEFORE the RTO
+# markers so "RTO Delivered" is not misread as a successful delivery.
+DELIVERED_STATUS_MARKERS = ("delivered",)
+
+
+def classify_tracking_status(status: str) -> tuple[bool, bool]:
+    """Classify a courier status string as (is_rto, is_delivered).
+
+    RTO wins over delivered: "RTO Delivered" means the parcel came back to us,
+    which is a loss, not a sale. Treating it as delivered would hide exactly
+    the cost this tracking exists to surface.
+    """
+    text = str(status or "").strip().lower()
+    if not text:
+        return False, False
+
+    is_rto = any(marker in text for marker in RTO_STATUS_MARKERS)
+    if is_rto:
+        return True, False
+
+    is_delivered = any(marker in text for marker in DELIVERED_STATUS_MARKERS)
+    return False, is_delivered
+
+
+def _parse_tracking_payload(payload: dict) -> dict | None:
+    """Extract the latest status from a courier/track/awb response.
+
+    Returns {"status", "status_at", "location", "is_rto", "is_delivered"} or
+    None when the response carries no usable status (unknown AWB, courier not
+    yet reporting, or an error object in place of tracking data).
+    """
+    data = (payload or {}).get("tracking_data") or {}
+
+    # Shiprocket reports failures as an `error` key *inside* tracking_data with
+    # an HTTP 200, so this must be checked explicitly.
+    if data.get("error"):
+        return None
+
+    status = None
+    track = data.get("shipment_track") or []
+    if track and isinstance(track[0], dict):
+        status = track[0].get("current_status")
+
+    status_at = None
+    location = None
+    activities = data.get("shipment_track_activities") or []
+    if activities and isinstance(activities[0], dict):
+        latest = activities[0]
+        # Prefer the activity text when the summary field is blank.
+        status = status or latest.get("activity")
+        status_at = latest.get("date")
+        location = latest.get("location")
+
+    if not status:
+        return None
+
+    is_rto, is_delivered = classify_tracking_status(status)
+    return {
+        "status": status,
+        "status_at": status_at,
+        "location": location,
+        "is_rto": is_rto,
+        "is_delivered": is_delivered,
+    }
+
+
+def fetch_tracking(awb_number: str, token: str) -> dict | None:
+    """Fetch the current courier status for one AWB, or None if unavailable.
+
+    Never raises: tracking is a best-effort enrichment, and one unknown AWB
+    must not abort a sweep over hundreds of shipments.
+    """
+    if not awb_number:
+        return None
+    try:
+        resp = _shiprocket_get(f"courier/track/awb/{awb_number}", token)
+    except RuntimeError as e:
+        logger.debug(f"  ⚠️ Tracking lookup failed for {awb_number}: {e}")
+        return None
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        logger.debug(f"  ⚠️ Tracking response for {awb_number} was not JSON.")
+        return None
+
+    return _parse_tracking_payload(payload)
+
+
+def sync_tracking(email: str, password: str, limit: int | None = None,
+                  refresh_settled: bool = False, dry_run: bool = False) -> dict:
+    """Refresh courier status for shipments in freight_data.db.
+
+    Only polls AWBs that are not already settled (delivered / RTO complete)
+    unless refresh_settled is set, since a settled status never changes and
+    every poll is an API call.
+
+    Returns {"checked", "updated", "rto", "delivered", "unavailable"}.
+    """
+    from freight_db import FreightDB
+
+    logger.info("🚚 Phase 4: Refreshing shipment tracking / RTO status...")
+    if dry_run:
+        logger.info("   (DRY RUN MODE - statuses will not be written)")
+
+    db = FreightDB()
+    pending = db.get_awbs_needing_tracking(limit=limit, refresh_settled=refresh_settled)
+    stats = {"checked": 0, "updated": 0, "rto": 0, "delivered": 0, "unavailable": 0}
+
+    if not pending:
+        logger.info("✅ No shipments need a tracking refresh.")
+        return stats
+
+    token = _get_api_token(email, password)
+    if not token:
+        raise RuntimeError("Shiprocket authentication failed")
+
+    logger.info(f"📦 Checking {len(pending)} shipment(s)...")
+
+    for row in pending:
+        awb = row["awb_number"]
+        stats["checked"] += 1
+
+        tracking = fetch_tracking(awb, token)
+        if not tracking:
+            stats["unavailable"] += 1
+            continue
+
+        if tracking["is_rto"]:
+            stats["rto"] += 1
+            logger.warning(
+                f"   🔁 RTO: order {row['channel_order_id']} (AWB {awb}) "
+                f"- {tracking['status']}"
+            )
+        elif tracking["is_delivered"]:
+            stats["delivered"] += 1
+
+        if dry_run:
+            logger.info(
+                f"   [DRY RUN] Would record {awb}: {tracking['status']}"
+            )
+            continue
+
+        if db.update_tracking(
+            awb,
+            status=tracking["status"],
+            status_at=tracking["status_at"],
+            location=tracking["location"],
+            is_rto=tracking["is_rto"],
+            is_delivered=tracking["is_delivered"],
+        ):
+            stats["updated"] += 1
+
+    logger.info(
+        f"✅ Tracking refreshed: {stats['updated']}/{stats['checked']} updated, "
+        f"{stats['delivered']} delivered, {stats['rto']} RTO, "
+        f"{stats['unavailable']} unavailable."
+    )
+    return stats
 
 
 def _generate_and_download_label(token: str, shipment_id: int, amazon_order_id: str, dry_run: bool = False) -> str | None:
