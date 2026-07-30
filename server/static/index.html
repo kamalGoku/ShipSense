@@ -114,6 +114,29 @@
                 </div>
             </section>
 
+            <!-- Order lookup: order ID / AWB → AWB + tracking details -->
+            <section class="stat-card mt-2" aria-label="Track an order">
+                <div class="flex items-center justify-between">
+                    <div>
+                        <h3>Track an Order</h3>
+                        <p class="text-muted text-sm">Enter an order ID or AWB to see the assigned waybill and its delivery status.</p>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-secondary" onclick="runCommand('track')" title="Refresh tracking for every shipment">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M3 21v-5h5"></path></svg>
+                        Refresh All
+                    </button>
+                </div>
+                <form class="search-box mt-2" onsubmit="trackOrder(); return false;">
+                    <label for="track-order-id" class="sr-only">Order ID or AWB</label>
+                    <input type="text" id="track-order-id" class="input" placeholder="e.g. 402-1234567-1234567 or an AWB" autocomplete="off">
+                    <button type="submit" class="btn btn-primary">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+                        Track
+                    </button>
+                </form>
+                <div id="track-result" class="mt-2 hidden" aria-live="polite"></div>
+            </section>
+
             <!-- Sync log (collapsible; expands when a sync starts) -->
             <section id="sync-log-section" class="mt-2" style="max-height: 0; overflow: hidden; transition: max-height 300ms ease;" aria-label="Sync log">
                 <div class="flex items-center justify-between" style="margin-bottom: var(--space-2);">
