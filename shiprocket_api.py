@@ -486,6 +486,44 @@ def sync_tracking(email: str, password: str, limit: int | None = None,
         logger.info("   (DRY RUN MODE - statuses will not be written)")
 
     db = FreightDB()
+
+    # ── Step 0: backfill AWBs for shipments that were stored without one ──
+    # Orders whose freight was recorded before a courier was assigned have
+    # awb_number = NULL. Without an AWB, they are invisible to the tracking
+    # loop below. Backfill from Shiprocket so they become trackable.
+    missing_awb = db.get_shipments_missing_awb()
+    if missing_awb:
+        token = _get_api_token(email, password)
+        if not token:
+            raise RuntimeError("Shiprocket authentication failed")
+
+        logger.info(f"🔗 Backfilling AWBs for {len(missing_awb)} shipment(s)...")
+        backfilled = 0
+        for entry in missing_awb:
+            sr_id = entry["shiprocket_order_id"]
+            try:
+                resp = _shiprocket_get(f"orders/show/{sr_id}", token)
+                data = resp.json().get("data", resp.json())
+                shipments = data.get("shipments") or data.get("shipment") or {}
+                if isinstance(shipments, dict):
+                    shipments = [shipments] if shipments else []
+                for s in shipments:
+                    awb = s.get("awb")
+                    if awb:
+                        if not dry_run:
+                            if db.update_awb(sr_id, awb):
+                                backfilled += 1
+                        else:
+                            logger.info(f"   [DRY RUN] Would set AWB {awb} for SR#{sr_id}")
+                            backfilled += 1
+                        break
+            except Exception as e:
+                logger.debug(f"   ⚠️ Could not fetch AWB for SR#{sr_id}: {e}")
+        logger.info(f"✅ AWB backfill: {backfilled}/{len(missing_awb)} updated.")
+    else:
+        token = None
+
+    # ── Step 1: refresh tracking statuses ──
     pending = db.get_awbs_needing_tracking(limit=limit, refresh_settled=refresh_settled)
     stats = {"checked": 0, "updated": 0, "rto": 0, "delivered": 0, "unavailable": 0}
 
@@ -493,7 +531,8 @@ def sync_tracking(email: str, password: str, limit: int | None = None,
         logger.info("✅ No shipments need a tracking refresh.")
         return stats
 
-    token = _get_api_token(email, password)
+    if not token:
+        token = _get_api_token(email, password)
     if not token:
         raise RuntimeError("Shiprocket authentication failed")
 

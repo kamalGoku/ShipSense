@@ -113,11 +113,13 @@ def test_parse_fee_result_returns_none_without_sku():
 def test_fetch_fee_estimates_returns_map(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.get_my_fees_estimates.return_value = _response(
         [_fee_entry("SKU1", 75.0), _fee_entry("SKU2", 120.0)]
     )
-    with patch.object(spapi_bulk, "ProductFees", return_value=client):
+    with patch.object(spapi_bulk, "ProductFees", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         fees = fetch_fee_estimates({"SKU1": 500.0, "SKU2": 800.0})
     assert fees == {"SKU1": 75.0, "SKU2": 120.0}
 
@@ -125,9 +127,11 @@ def test_fetch_fee_estimates_returns_map(monkeypatch):
 def test_fetch_fee_estimates_skips_zero_and_missing_prices(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.get_my_fees_estimates.return_value = _response([_fee_entry("SKU1", 75.0)])
-    with patch.object(spapi_bulk, "ProductFees", return_value=client):
+    with patch.object(spapi_bulk, "ProductFees", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         fees = fetch_fee_estimates(
             {"SKU1": 500.0, "SKU2": 0.0, "SKU3": None, "": 100.0}
         )
@@ -146,13 +150,15 @@ def test_fetch_fee_estimates_empty_input_makes_no_call():
 def test_fetch_fee_estimates_batches_at_20(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     sku_prices = {f"SKU{i:03d}": 100.0 + i for i in range(45)}
     client = MagicMock()
     client.get_my_fees_estimates.side_effect = lambda reqs: _response(
         [_fee_entry(r["IdValue"], 10.0) for r in reqs]
     )
     with patch.object(spapi_bulk, "ProductFees", return_value=client), \
-         patch.object(spapi_bulk.time, "sleep") as sleep:
+         patch.object(spapi_bulk.time, "sleep") as sleep, \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         fees = fetch_fee_estimates(sku_prices)
 
     assert client.get_my_fees_estimates.call_count == 3  # 20 + 20 + 5
@@ -169,6 +175,7 @@ def test_fetch_fee_estimates_partial_batch_failure_keeps_going(monkeypatch):
     """One failing batch must not lose the other batch's results."""
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     sku_prices = {f"SKU{i:03d}": 100.0 for i in range(25)}
     client = MagicMock()
     client.get_my_fees_estimates.side_effect = [
@@ -176,7 +183,8 @@ def test_fetch_fee_estimates_partial_batch_failure_keeps_going(monkeypatch):
         _response([_fee_entry("SKU024", 10.0)]),
     ]
     with patch.object(spapi_bulk, "ProductFees", return_value=client), \
-         patch.object(spapi_bulk.time, "sleep"):
+         patch.object(spapi_bulk.time, "sleep"), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         fees = fetch_fee_estimates(sku_prices)
     assert fees == {"SKU024": 10.0}
 
@@ -270,9 +278,11 @@ def _shipment_payload(order_id, fee, next_token=None):
 def test_fetch_financial_events_range_single_page(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.return_value = _shipment_payload("402-a", 100.0)
-    with patch.object(spapi_bulk, "FinancesV0", return_value=client):
+    with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         result = fetch_financial_events_range("2026-01-01T00:00:00Z")
 
     assert result == {"402-a": {"fees": 100.0, "refunds": 0.0, "fetched": True}}
@@ -284,9 +294,11 @@ def test_fetch_financial_events_range_single_page(monkeypatch):
 def test_fetch_financial_events_range_passes_posted_before(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.return_value = _response({"FinancialEvents": {}})
-    with patch.object(spapi_bulk, "FinancesV0", return_value=client):
+    with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         fetch_financial_events_range("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z")
     assert client.list_financial_events.call_args[1]["PostedBefore"] == "2026-02-01T00:00:00Z"
 
@@ -294,13 +306,15 @@ def test_fetch_financial_events_range_passes_posted_before(monkeypatch):
 def test_fetch_financial_events_range_follows_pagination(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.side_effect = [
         _shipment_payload("402-a", 100.0, next_token="TOKEN1"),
         _shipment_payload("402-b", 50.0),
     ]
     with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
-         patch.object(spapi_bulk.time, "sleep"):
+         patch.object(spapi_bulk.time, "sleep"), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         result = fetch_financial_events_range("2026-01-01T00:00:00Z")
 
     assert set(result) == {"402-a", "402-b"}
@@ -312,13 +326,15 @@ def test_fetch_financial_events_range_accumulates_across_pages(monkeypatch):
     """The same order appearing on two pages must sum, not overwrite."""
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.side_effect = [
         _shipment_payload("402-a", 60.0, next_token="T"),
         _shipment_payload("402-a", 40.0),
     ]
     with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
-         patch.object(spapi_bulk.time, "sleep"):
+         patch.object(spapi_bulk.time, "sleep"), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         result = fetch_financial_events_range("2026-01-01T00:00:00Z")
     assert result["402-a"]["fees"] == 100.0
 
@@ -327,9 +343,11 @@ def test_fetch_financial_events_range_first_page_failure_raises(monkeypatch):
     """A hard failure must not masquerade as an empty window."""
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.side_effect = RuntimeError("boom")
-    with patch.object(spapi_bulk, "FinancesV0", return_value=client):
+    with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         with pytest.raises(RuntimeError):
             fetch_financial_events_range("2026-01-01T00:00:00Z")
 
@@ -337,13 +355,15 @@ def test_fetch_financial_events_range_first_page_failure_raises(monkeypatch):
 def test_fetch_financial_events_range_later_page_failure_returns_partial(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.side_effect = [
         _shipment_payload("402-a", 100.0, next_token="T"),
         RuntimeError("boom"),
     ]
     with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
-         patch.object(spapi_bulk.time, "sleep"):
+         patch.object(spapi_bulk.time, "sleep"), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         result = fetch_financial_events_range("2026-01-01T00:00:00Z")
     assert set(result) == {"402-a"}
 
@@ -352,13 +372,15 @@ def test_fetch_financial_events_range_page_cap(monkeypatch):
     """A never-ending next_token must terminate at the page cap."""
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.return_value = _shipment_payload(
         "402-a", 1.0, next_token="ALWAYS"
     )
     with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
          patch.object(spapi_bulk.time, "sleep"), \
-         patch.object(spapi_bulk, "MAX_FINANCE_PAGES", 5):
+         patch.object(spapi_bulk, "MAX_FINANCE_PAGES", 5), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         result = fetch_financial_events_range("2026-01-01T00:00:00Z")
     assert client.list_financial_events.call_count == 5
     assert result["402-a"]["fees"] == 5.0
@@ -367,7 +389,9 @@ def test_fetch_financial_events_range_page_cap(monkeypatch):
 def test_fetch_financial_events_range_empty_window(monkeypatch):
     for k, v in CREDS.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(spapi_bulk, "SP_API_AVAILABLE", True)
     client = MagicMock()
     client.list_financial_events.return_value = _response({"FinancialEvents": {}})
-    with patch.object(spapi_bulk, "FinancesV0", return_value=client):
+    with patch.object(spapi_bulk, "FinancesV0", return_value=client), \
+         patch.object(spapi_bulk, "_marketplace", return_value="IN"):
         assert fetch_financial_events_range("2026-01-01T00:00:00Z") == {}

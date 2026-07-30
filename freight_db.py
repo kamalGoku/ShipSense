@@ -278,6 +278,52 @@ class FreightDB:
             logger.error(f"Failed to look up shipment: {e}")
             return None
 
+    def get_shipments_missing_awb(self):
+        """Shipments that have a shiprocket_order_id but no AWB.
+
+        These are orders whose freight was recorded before a courier was
+        assigned. The caller can look up the AWB from Shiprocket and
+        backfill it with update_awb().
+        """
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT shiprocket_order_id, channel_order_id
+                    FROM shipments
+                    WHERE (awb_number IS NULL OR awb_number = '')
+                      AND shiprocket_order_id IS NOT NULL
+                      AND shiprocket_order_id != ''
+                """)
+                return [
+                    {"shiprocket_order_id": row[0], "channel_order_id": row[1]}
+                    for row in cursor.fetchall()
+                ]
+        except Exception as e:
+            logger.error(f"Failed to list shipments missing AWB: {e}")
+            return []
+
+    def update_awb(self, shiprocket_order_id, awb_number):
+        """Set the AWB on a shipment row identified by shiprocket_order_id.
+
+        Returns True if a row was updated.
+        """
+        if not shiprocket_order_id or not awb_number:
+            return False
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE shipments SET awb_number = ?
+                    WHERE shiprocket_order_id = ?
+                      AND (awb_number IS NULL OR awb_number = '')
+                """, (str(awb_number), str(shiprocket_order_id)))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Failed to update AWB for SR#{shiprocket_order_id}: {e}")
+            return False
+
     def get_awbs_needing_tracking(self, limit=None, refresh_settled=False):
         """AWBs worth polling, freshest shipments first.
 
