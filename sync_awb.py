@@ -18,6 +18,7 @@ from state_manager import (
 from shiprocket_api import (
     fetch_shiprocket_orders, auto_assign_couriers,
     check_new_orders, download_label_for_specific_order,
+    sync_tracking,
 )
 from amazon_api import confirm_shipment_api, fetch_amazon_new_orders
 import pdf_tool
@@ -378,7 +379,59 @@ def build_parser() -> argparse.ArgumentParser:
                              f"Legacy alias for --channel '{config.WOO_CHANNEL_NAME}'.")
     parser.add_argument("--orders", type=str,
                         help="Comma-separated list of order IDs to process")
+    parser.add_argument("--track", action="store_true",
+                        help="Refresh courier status / RTO flags for shipped orders "
+                             "and print an RTO report, then exit")
+    parser.add_argument("--track-limit", type=int, default=None, metavar="N",
+                        help="With --track, poll at most N shipments (newest first)")
+    parser.add_argument("--track-all", action="store_true",
+                        help="With --track, re-poll settled shipments too "
+                             "(delivered / RTO complete). Costs one API call each.")
     return parser
+
+
+def run_tracking(args) -> None:
+    """--track mode: refresh courier statuses, then report RTO exposure."""
+    from freight_db import FreightDB
+
+    print("\n" + "═" * 60)
+    print("  Refreshing shipment tracking / RTO status")
+    print("═" * 60)
+
+    sync_tracking(
+        email=SHIPROCKET_EMAIL,
+        password=SHIPROCKET_PASSWORD,
+        limit=args.track_limit,
+        refresh_settled=args.track_all,
+        dry_run=args.dry_run,
+    )
+
+    db = FreightDB()
+    summary = db.get_tracking_summary()
+
+    print("\n" + "─" * 60)
+    print("  📊 DELIVERY / RTO SUMMARY")
+    print("─" * 60)
+    print(f"  Tracked shipments : {summary['total_tracked']}")
+    print(f"  Delivered         : {summary['delivered']}")
+    print(f"  In transit        : {summary['in_transit']}")
+    print(f"  RTO (returned)    : {summary['rto']}")
+    print(f"  Not yet tracked   : {summary['untracked']}")
+    print(f"  RTO rate (settled): {summary['rto_rate']}%")
+    print(f"  Freight lost to RTO: ₹{summary['rto_freight_cost']:,.2f}")
+    print("  (forward freight only — the return leg is usually billed too)")
+
+    rto_orders = db.get_rto_shipments(limit=20)
+    if rto_orders:
+        print("\n" + "─" * 60)
+        print(f"  🔁 RECENT RTOs (showing {len(rto_orders)})")
+        print("─" * 60)
+        for r in rto_orders:
+            freight = r["freight_amount"] or 0.0
+            print(f"  {str(r['channel_order_id'] or '-'):<22} "
+                  f"{str(r['awb_number'] or '-'):<16} "
+                  f"₹{freight:>8,.2f}  {r['tracking_status']}")
+    print("═" * 60)
 
 
 def _run_phase(name: str, fn, *fn_args, **fn_kwargs):
@@ -425,6 +478,16 @@ def main():
     # --- CHECK-NEW MODE ---
     if args.check_new:
         _run_phase("CHECK-NEW", run_check_new, args)
+        return
+
+    # --- TRACKING MODE ---
+    # Runs before the Amazon credential check below: tracking only talks to
+    # Shiprocket, so it must work on an installation without SP-API access.
+    if args.track:
+        if not SHIPROCKET_EMAIL or not SHIPROCKET_PASSWORD:
+            logger.error("❌ Missing environment variables: SHIPROCKET_EMAIL, SHIPROCKET_PASSWORD")
+            sys.exit(1)
+        _run_phase("TRACKING", run_tracking, args)
         return
 
     # --- PRINT SPECIFIC ORDER MODE ---
