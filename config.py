@@ -61,10 +61,26 @@ COURIER_PREFERENCE = [
 SHIPROCKET_MAX_PAGES = int(os.getenv("SHIPROCKET_MAX_PAGES", "5"))
 SHIPROCKET_PAGE_SIZE = int(os.getenv("SHIPROCKET_PAGE_SIZE", "100"))
 
+# How to choose among the couriers in COURIER_PREFERENCE that are serviceable
+# for an order. Candidates are ALWAYS restricted to COURIER_PREFERENCE first;
+# this only controls the ordering within that allowed set.
+#   "cheapest"   – lowest quoted freight charge first (ties broken by the
+#                  COURIER_PREFERENCE order)
+#   "preference" – strict COURIER_PREFERENCE order, ignoring rates (legacy)
+COURIER_SELECTION_STRATEGY = os.getenv("COURIER_SELECTION_STRATEGY", "cheapest").strip().lower()
+
+# For COD orders, add the courier's quoted RTO charge to the comparison, scaled
+# by the assumed RTO probability. COD orders get returned far more often than
+# prepaid, and a courier with cheap forward freight but an expensive return can
+# cost more overall. Set to 0 to compare on forward freight alone.
+RTO_RISK_WEIGHT_COD = float(os.getenv("RTO_RISK_WEIGHT_COD", "0.15"))
+
 # ──────────────────────────────────────────────────
 # Financial assumptions (dashboard estimates)
 # ──────────────────────────────────────────────────
-# Fee rate assumed when real Amazon fees are unavailable (estimate, flagged in output)
+# Fee rate assumed when real Amazon fees are unavailable (estimate, flagged in output).
+# Only used as a last resort: the ProductFees API is consulted first when
+# USE_SPAPI_FEE_ESTIMATES is on (see below).
 ESTIMATED_AMAZON_FEE_RATE = float(os.getenv("ESTIMATED_AMAZON_FEE_RATE", "0.25"))
 # WooCommerce payment gateway fee rate
 PAYMENT_GATEWAY_FEE_RATE = float(os.getenv("PAYMENT_GATEWAY_FEE_RATE", "0.02"))
@@ -72,6 +88,28 @@ PAYMENT_GATEWAY_FEE_RATE = float(os.getenv("PAYMENT_GATEWAY_FEE_RATE", "0.02"))
 FULL_REFUND_TOLERANCE = float(os.getenv("FULL_REFUND_TOLERANCE", "1.0"))
 # How far back the first-ever sync looks (days)
 INITIAL_SYNC_DAYS = int(os.getenv("INITIAL_SYNC_DAYS", "1825"))
+
+# ──────────────────────────────────────────────────
+# Bulk SP-API reads (python-amazon-sp-api, optional dependency)
+# ──────────────────────────────────────────────────
+def _flag(name: str, default: str = "true") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+# Ask Amazon's ProductFees API for real fee estimates instead of applying the
+# flat ESTIMATED_AMAZON_FEE_RATE. Falls back to the flat rate per SKU when the
+# API has no answer.
+USE_SPAPI_FEE_ESTIMATES = _flag("USE_SPAPI_FEE_ESTIMATES")
+
+# Sweep finances/v0/financialEvents once for a date range instead of making one
+# call per order (each of which costs a 2s rate-limit sleep). Orders still
+# missing after the sweep fall back to the per-order path.
+USE_SPAPI_BULK_FINANCES = _flag("USE_SPAPI_BULK_FINANCES")
+
+# How far back the bulk finances sweep looks when no watermark exists yet.
+# Amazon retains financialEvents for about 2 years; a very wide range mostly
+# costs pagination time.
+BULK_FINANCES_LOOKBACK_DAYS = int(os.getenv("BULK_FINANCES_LOOKBACK_DAYS", "180"))
 
 # ──────────────────────────────────────────────────
 # HTTP behavior

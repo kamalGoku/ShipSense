@@ -429,3 +429,287 @@ def test_fees_estimated_false_with_real_zero_fees():
     norm = _normalize_amazon_order(cached, {}, {}, {})
     assert norm["fees_estimated"] is False
     assert norm["fees"] == 0.0
+
+
+# ── SP-API fee estimates (spapi_bulk integration) ───────────────────────
+
+def _pending_fees_order(order_id="402-nofin", price=500.0, quantity=1,
+                        sku="SKU1"):
+    """A cached order whose real fees have not posted, so fees get estimated."""
+    return {
+        "order_id": order_id,
+        "platform": config.AMAZON_PLATFORM_KEY,
+        "status": "Shipped",
+        "created_at": "2026-05-18T10:00:00Z",
+        "updated_at": "2026-05-18T10:00:00Z",
+        "items": [{"sku": sku, "price": price, "quantity": quantity,
+                   "title": "Item 1"}],
+        "finances": None,
+    }
+
+
+def test_orders_needing_fee_estimates_selects_only_unposted():
+    posted = _cached_amazon_order("402-posted", refunds=0.0, fees=75.0)
+    pending = _pending_fees_order("402-pending")
+    cancelled = _pending_fees_order("402-cancelled")
+    cancelled["status"] = "Canceled"
+    no_items = _pending_fees_order("402-noitems")
+    no_items["items"] = None
+    woo = _pending_fees_order("9310")
+    woo["platform"] = config.WOO_PLATFORM_KEY
+
+    selected = sync_dashboard._orders_needing_fee_estimates(
+        [posted, pending, cancelled, no_items, woo]
+    )
+    assert [o["order_id"] for o in selected] == ["402-pending"]
+
+
+def test_reference_unit_prices_divides_by_quantity_and_takes_max():
+    orders = [
+        _pending_fees_order("402-a", price=1000.0, quantity=2),  # unit 500
+        _pending_fees_order("402-b", price=700.0, quantity=1),   # unit 700
+    ]
+    assert sync_dashboard._reference_unit_prices(orders) == {"SKU1": 700.0}
+
+
+def test_reference_unit_prices_skips_unusable_lines():
+    order = _pending_fees_order("402-a")
+    order["items"] = [
+        {"sku": None, "price": 500.0, "quantity": 1},
+        {"sku": "SKU2", "price": 0.0, "quantity": 1},
+    ]
+    assert sync_dashboard._reference_unit_prices([order]) == {}
+
+
+def test_estimate_order_fees_scales_from_reference_price():
+    """A SKU sold below its reference price gets a proportionally lower fee."""
+    items = [{"sku": "SKU1", "price": 250.0, "quantity": 1}]
+    # Reference 500 → fee 75. This order sold at 250, so expect 37.5.
+    assert sync_dashboard._estimate_order_fees(items, {"SKU1": (500.0, 75.0)}) == 37.5
+
+
+def test_estimate_order_fees_multiplies_by_quantity():
+    items = [{"sku": "SKU1", "price": 1000.0, "quantity": 2}]  # unit 500
+    assert sync_dashboard._estimate_order_fees(items, {"SKU1": (500.0, 75.0)}) == 150.0
+
+
+def test_estimate_order_fees_returns_none_when_any_sku_unknown():
+    """Partial coverage must fall back wholesale, not mix real with guessed."""
+    items = [
+        {"sku": "SKU1", "price": 500.0, "quantity": 1},
+        {"sku": "SKU2", "price": 300.0, "quantity": 1},
+    ]
+    assert sync_dashboard._estimate_order_fees(items, {"SKU1": (500.0, 75.0)}) is None
+
+
+def test_estimate_order_fees_returns_none_without_estimates():
+    items = [{"sku": "SKU1", "price": 500.0, "quantity": 1}]
+    assert sync_dashboard._estimate_order_fees(items, {}) is None
+    assert sync_dashboard._estimate_order_fees(items, None) is None
+
+
+def test_normalize_uses_spapi_estimate_over_flat_rate():
+    cached = _pending_fees_order("402-nofin", price=500.0)
+    norm = _normalize_amazon_order(cached, {}, {}, {}, {"SKU1": (500.0, 60.0)})
+    # 60 from Amazon, not 125 from the flat 25% rate.
+    assert norm["fees"] == 60.0
+    assert norm["fees_estimated"] is True
+    assert norm["fee_estimate_source"] == "spapi"
+
+
+def test_normalize_falls_back_to_flat_rate_without_estimate():
+    cached = _pending_fees_order("402-nofin", price=500.0)
+    norm = _normalize_amazon_order(cached, {}, {}, {}, {})
+    assert norm["fees"] == round(500.0 * config.ESTIMATED_AMAZON_FEE_RATE, 2)
+    assert norm["fees_estimated"] is True
+    assert norm["fee_estimate_source"] == "flat_rate"
+
+
+def test_normalize_posted_fees_ignore_estimates_entirely():
+    """Real posted fees must never be replaced by an estimate."""
+    cached = _cached_amazon_order("402-posted", refunds=0.0, fees=75.0)
+    norm = _normalize_amazon_order(cached, {}, {}, {}, {"SKU1": (500.0, 999.0)})
+    assert norm["fees"] == 75.0
+    assert norm["fees_estimated"] is False
+    assert "fee_estimate_source" not in norm
+
+
+def test_build_fee_estimate_map_disabled_makes_no_call(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", False)
+    with patch("sync_dashboard.fetch_fee_estimates") as mock_fetch:
+        assert sync_dashboard._build_fee_estimate_map([_pending_fees_order()]) == {}
+        mock_fetch.assert_not_called()
+
+
+def test_build_fee_estimate_map_pairs_price_with_fee(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", True)
+    with patch("sync_dashboard.fetch_fee_estimates", return_value={"SKU1": 60.0}):
+        result = sync_dashboard._build_fee_estimate_map([_pending_fees_order()])
+    assert result == {"SKU1": (500.0, 60.0)}
+
+
+def test_build_fee_estimate_map_unavailable_degrades_to_empty(monkeypatch):
+    """A missing dependency must not break the dashboard sync."""
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", True)
+    with patch("sync_dashboard.fetch_fee_estimates",
+               side_effect=sync_dashboard.SpApiBulkUnavailable("no dep")):
+        assert sync_dashboard._build_fee_estimate_map([_pending_fees_order()]) == {}
+
+
+def test_build_fee_estimate_map_api_error_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", True)
+    with patch("sync_dashboard.fetch_fee_estimates", side_effect=RuntimeError("boom")):
+        assert sync_dashboard._build_fee_estimate_map([_pending_fees_order()]) == {}
+
+
+# ── bulk finances sweep (spapi_bulk integration) ────────────────────────
+
+def test_bulk_finances_disabled_makes_no_call(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", False)
+    with patch("sync_dashboard.fetch_financial_events_range") as mock_sweep:
+        result = sync_dashboard._bulk_finances_for_delta(
+            OrderDB(), [{"amazon_order_id": "402-a", "created_at": "2026-05-18T10:00:00Z"}]
+        )
+        assert result == {}
+        mock_sweep.assert_not_called()
+
+
+def test_bulk_finances_empty_delta_makes_no_call(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    with patch("sync_dashboard.fetch_financial_events_range") as mock_sweep:
+        assert sync_dashboard._bulk_finances_for_delta(OrderDB(), []) == {}
+        mock_sweep.assert_not_called()
+
+
+def test_bulk_finances_window_starts_at_earliest_order(monkeypatch):
+    """The window keys off the earliest purchase date, not the watermark,
+    because events post days after the order."""
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    monkeypatch.setattr(config, "BULK_FINANCES_LOOKBACK_DAYS", 3650)
+    with patch("sync_dashboard.fetch_financial_events_range",
+               return_value={}) as mock_sweep:
+        sync_dashboard._bulk_finances_for_delta(OrderDB(), [
+            {"amazon_order_id": "402-b", "created_at": "2026-05-20T10:00:00Z"},
+            {"amazon_order_id": "402-a", "created_at": "2026-05-18T10:00:00Z"},
+        ])
+    assert mock_sweep.call_args[0][0] == "2026-05-18T10:00:00Z"
+
+
+def test_bulk_finances_window_clamped_to_lookback(monkeypatch):
+    """An ancient order must not widen the sweep past the lookback floor."""
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    monkeypatch.setattr(config, "BULK_FINANCES_LOOKBACK_DAYS", 30)
+    with patch("sync_dashboard.fetch_financial_events_range",
+               return_value={}) as mock_sweep:
+        sync_dashboard._bulk_finances_for_delta(OrderDB(), [
+            {"amazon_order_id": "402-old", "created_at": "2015-01-01T00:00:00Z"},
+        ])
+    assert mock_sweep.call_args[0][0] > "2015-01-01T00:00:00Z"
+
+
+def test_bulk_finances_unavailable_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    with patch("sync_dashboard.fetch_financial_events_range",
+               side_effect=sync_dashboard.SpApiBulkUnavailable("no dep")):
+        assert sync_dashboard._bulk_finances_for_delta(
+            OrderDB(), [{"amazon_order_id": "402-a", "created_at": "2026-05-18T10:00:00Z"}]
+        ) == {}
+
+
+def test_bulk_finances_error_degrades_to_empty(monkeypatch):
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    with patch("sync_dashboard.fetch_financial_events_range",
+               side_effect=RuntimeError("boom")):
+        assert sync_dashboard._bulk_finances_for_delta(
+            OrderDB(), [{"amazon_order_id": "402-a", "created_at": "2026-05-18T10:00:00Z"}]
+        ) == {}
+
+
+def test_sweep_hit_skips_per_order_finances_call(monkeypatch):
+    """An order covered by the sweep must not trigger a per-order fetch."""
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", False)
+
+    sweep = {"402-swept": {"fees": 88.0, "refunds": 0.0, "fetched": True}}
+    finances_mock = MagicMock(return_value={"fees": 0.0, "refunds": 0.0,
+                                            "fetched": True})
+
+    with patch("sync_dashboard.fetch_amazon_all_orders", return_value=[
+                   {"amazon_order_id": "402-swept", "status": "Shipped",
+                    "created_at": "2026-05-18T10:00:00Z"}]), \
+         patch("sync_dashboard.get_order_items_details", return_value=[
+                   {"sku": "SKU1", "price": 500.0, "quantity": 1, "title": "Item 1"}]), \
+         patch("sync_dashboard.fetch_order_finances", finances_mock), \
+         patch("sync_dashboard.fetch_financial_events_range", return_value=sweep), \
+         patch("sync_dashboard.time.sleep") as sleep_mock:
+        _sync_amazon_to_db(OrderDB())
+
+    finances_mock.assert_not_called()
+    sleep_mock.assert_not_called()
+    stored = OrderDB().get_order("402-swept")
+    assert stored["finances"]["fees"] == 88.0
+    assert stored["finances"]["fetched"] is True
+
+
+def test_sweep_miss_falls_back_to_per_order_finances(monkeypatch):
+    """An order absent from the sweep is NOT assumed to be zero-fee."""
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", False)
+
+    finances_mock = MagicMock(return_value={"fees": 42.0, "refunds": 0.0,
+                                            "fetched": True})
+
+    with patch("sync_dashboard.fetch_amazon_all_orders", return_value=[
+                   {"amazon_order_id": "402-missed", "status": "Shipped",
+                    "created_at": "2026-05-18T10:00:00Z"}]), \
+         patch("sync_dashboard.get_order_items_details", return_value=[
+                   {"sku": "SKU1", "price": 500.0, "quantity": 1, "title": "Item 1"}]), \
+         patch("sync_dashboard.fetch_order_finances", finances_mock), \
+         patch("sync_dashboard.fetch_financial_events_range", return_value={}), \
+         patch("sync_dashboard.time.sleep"):
+        _sync_amazon_to_db(OrderDB())
+
+    finances_mock.assert_called_once_with("402-missed")
+    assert OrderDB().get_order("402-missed")["finances"]["fees"] == 42.0
+
+
+def test_sweep_does_not_refetch_already_posted_finances(monkeypatch):
+    """A cached order with posted fees is skipped regardless of the sweep."""
+    monkeypatch.setattr(config, "USE_SPAPI_BULK_FINANCES", True)
+    monkeypatch.setattr(config, "USE_SPAPI_FEE_ESTIMATES", False)
+
+    o = OrderDB()
+    o.upsert_order(order_id="402-posted", platform=config.AMAZON_PLATFORM_KEY,
+                   status="Shipped", created_at="2026-05-18T10:00:00Z",
+                   updated_at="2026-05-18T10:00:00Z",
+                   items=[{"sku": "SKU1", "price": 500.0, "quantity": 1,
+                           "title": "Item 1"}],
+                   finances={"fees": 75.0, "refunds": 0.0, "fetched": True})
+
+    finances_mock = MagicMock()
+    sweep = {"402-posted": {"fees": 999.0, "refunds": 0.0, "fetched": True}}
+
+    with patch("sync_dashboard.fetch_amazon_all_orders", return_value=[
+                   {"amazon_order_id": "402-posted", "status": "Shipped",
+                    "created_at": "2026-05-18T10:00:00Z"}]), \
+         patch("sync_dashboard.get_order_items_details", return_value=[]), \
+         patch("sync_dashboard.fetch_order_finances", finances_mock), \
+         patch("sync_dashboard.fetch_financial_events_range", return_value=sweep), \
+         patch("sync_dashboard.time.sleep"):
+        _sync_amazon_to_db(OrderDB())
+
+    finances_mock.assert_not_called()
+    assert OrderDB().get_order("402-posted")["finances"]["fees"] == 75.0
+
+
+def test_sync_data_output_includes_tracking_summary():
+    """The dashboard payload carries RTO exposure from freight_data.db."""
+    db = FreightDB()
+    db.insert_freight("402-rto", "1", "AWB-rto", 60.0)
+    db.update_tracking("AWB-rto", "RTO Initiated", is_rto=True)
+
+    out = _run_sync()
+
+    tracking = out["tracking"]
+    assert tracking["rto"] == 1
+    assert tracking["rto_freight_cost"] == 60.0
