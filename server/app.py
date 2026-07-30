@@ -32,6 +32,9 @@ if ROOT_DIR not in sys.path:
 import config
 from amazon_api import fetch_amazon_new_orders
 from shiprocket_api import check_new_orders
+from logger import get_logger
+
+logger = get_logger(__name__)
 
 STATE_FILE = config.STATE_FILE_PATH
 STATIC_DIR = os.path.join(SERVER_DIR, "static")
@@ -137,6 +140,7 @@ CMD_MAP = {
     "check-new": [sys.executable, "sync_awb.py", "--check-new"],
     "dry-run": [sys.executable, "sync_awb.py", "--dry-run"],
     "sync-dashboard": [sys.executable, "sync_dashboard.py"],
+    "track": [sys.executable, "sync_awb.py", "--track"],
 }
 # Order / AWB identifiers: alphanumeric plus dashes and underscores.
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -303,6 +307,161 @@ def _parse_order_date(value):
     return dt
 
 
+# ──────────────────────────────────────────────────
+# Order → AWB → tracking lookup
+# ──────────────────────────────────────────────────
+
+def _state_order_record(identifier: str):
+    """Find an order in sync_state.json by order id or AWB.
+
+    sync_state.json is the pipeline's own record, so it is the authority on
+    which courier/AWB was assigned. Returns the raw record or None.
+    """
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        return None
+
+    target = str(identifier).strip().lower()
+    for order in state.get("orders") or []:
+        for key in ("amazon_order_id", "shiprocket_order_id", "awb_number"):
+            value = order.get(key)
+            if value and str(value).strip().lower() == target:
+                return order
+    return None
+
+
+def _tracking_response(identifier: str, refreshed: bool = False,
+                       refresh_error: str = None):
+    """Assemble the lookup payload for one order id / AWB."""
+    from freight_db import FreightDB
+
+    state_order = _state_order_record(identifier)
+
+    # An AWB from state is more specific than the identifier itself, so prefer
+    # it when resolving the freight row.
+    awb = None
+    if state_order:
+        candidate = state_order.get("awb_number")
+        if candidate and str(candidate) != "No AWB":
+            awb = str(candidate)
+
+    shipment = FreightDB().get_shipment(
+        channel_order_id=identifier, awb_number=awb or identifier
+    )
+    if shipment and not awb:
+        awb = shipment.get("awb_number")
+
+    if not state_order and not shipment:
+        return None
+
+    order_id = (
+        (state_order or {}).get("amazon_order_id")
+        or (shipment or {}).get("channel_order_id")
+        or identifier
+    )
+
+    result = {
+        "query": identifier,
+        "order_id": order_id,
+        "awb_number": awb,
+        "courier_name": (state_order or {}).get("courier_name"),
+        "synced_to_amazon": bool((state_order or {}).get("synced_to_amazon")),
+        "label_printed": bool((state_order or {}).get("label_printed")),
+        "freight_amount": (shipment or {}).get("freight_amount"),
+        "charged_weight": (shipment or {}).get("charged_weight"),
+        "zone": (shipment or {}).get("zone"),
+        "shipped_at": (shipment or {}).get("created_at"),
+        # Tracking fields are None until `sync_awb.py --track` (or the refresh
+        # button, which runs the same code for one AWB) has populated them.
+        "tracking_status": (shipment or {}).get("tracking_status"),
+        "tracking_status_at": (shipment or {}).get("tracking_status_at"),
+        "tracking_location": (shipment or {}).get("tracking_location"),
+        "tracking_updated_at": (shipment or {}).get("tracking_updated_at"),
+        "is_rto": bool((shipment or {}).get("is_rto")),
+        "is_delivered": bool((shipment or {}).get("is_delivered")),
+        "refreshed": refreshed,
+    }
+    if refresh_error:
+        result["refresh_error"] = refresh_error
+    return result
+
+
+@api.get("/api/track/{identifier}")
+def track_order(identifier: str):
+    """Cached AWB + tracking details for an order id or AWB. No API calls."""
+    if not ORDER_ID_RE.match(identifier):
+        raise HTTPException(status_code=400, detail="Invalid order ID or AWB")
+
+    result = _tracking_response(identifier)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No shipment found for '{identifier}'. It may not be shipped yet.",
+        )
+    return result
+
+
+@api.post("/api/track/{identifier}/refresh")
+async def refresh_order_tracking(identifier: str):
+    """Poll the courier for this one AWB, persist the status, and return it.
+
+    This is the single-order equivalent of `sync_awb.py --track`: same client,
+    same classification, same table. Kept POST because it writes.
+    """
+    if not ORDER_ID_RE.match(identifier):
+        raise HTTPException(status_code=400, detail="Invalid order ID or AWB")
+
+    cached = _tracking_response(identifier)
+    if cached is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No shipment found for '{identifier}'. It may not be shipped yet.",
+        )
+
+    awb = cached.get("awb_number")
+    if not awb:
+        return {**cached, "refresh_error": "No AWB assigned yet — nothing to track."}
+
+    def _poll():
+        from freight_db import FreightDB
+        from shiprocket_api import _get_api_token, fetch_tracking
+
+        token = _get_api_token(
+            os.getenv("SHIPROCKET_EMAIL"), os.getenv("SHIPROCKET_PASSWORD")
+        )
+        if not token:
+            return "Shiprocket authentication failed."
+
+        tracking = fetch_tracking(awb, token)
+        if not tracking:
+            return "The courier has no tracking data for this AWB yet."
+
+        FreightDB().update_tracking(
+            awb,
+            status=tracking["status"],
+            status_at=tracking["status_at"],
+            location=tracking["location"],
+            is_rto=tracking["is_rto"],
+            is_delivered=tracking["is_delivered"],
+        )
+        return None
+
+    try:
+        error = await asyncio.wait_for(
+            asyncio.to_thread(_poll), timeout=PENDING_ORDERS_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        error = f"Tracking lookup timed out after {PENDING_ORDERS_TIMEOUT:.0f}s."
+    except Exception as e:
+        error = f"Tracking lookup failed: {e}"
+
+    return _tracking_response(identifier, refreshed=error is None, refresh_error=error)
+
+
 @api.get("/api/pending-orders")
 async def get_pending_orders_api():
     errors = []
@@ -349,8 +508,8 @@ async def get_pending_orders_api():
     woo_extra = {}
     if woo_order_ids:
         try:
-            db_path = os.path.join(ROOT_DIR, "freight", "orders_data.db")
-            with sqlite3.connect(db_path) as conn:
+            # Via config so ORDERS_DB_PATH is honored, like order_db.py.
+            with sqlite3.connect(config.ORDERS_DB_PATH) as conn:
                 cursor = conn.cursor()
                 placeholders = ",".join(["?"] * len(woo_order_ids))
                 cursor.execute(f"SELECT order_id, finances_json, items_json FROM orders WHERE order_id IN ({placeholders})", woo_order_ids)
@@ -364,6 +523,15 @@ async def get_pending_orders_api():
                         total_qty = sum(item.get("quantity", 1) for item in items)
                         extra["items"] = str(total_qty)
                     woo_extra[str(row[0])] = extra
+        except sqlite3.OperationalError as e:
+            # A missing cache (no dashboard sync has run yet) is not an error:
+            # enrichment is optional and the Shiprocket fallback below covers
+            # every field. Surfacing it would show a scary DB error on a fresh
+            # install. Anything else still gets reported.
+            if "no such table" not in str(e):
+                errors.append(f"DB Error: {e}")
+            else:
+                logger.info("ℹ️  Orders cache not initialized yet; using Shiprocket fields for enrichment.")
         except Exception as e:
             errors.append(f"DB Error: {e}")
 

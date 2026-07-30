@@ -144,6 +144,133 @@ function runManualPrint() {
 }
 
 /* --------------------------------------------------------------------------
+   Order lookup: order ID / AWB -> AWB + tracking details
+   -------------------------------------------------------------------------- */
+const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/** Badge for a courier status. RTO is checked first: "RTO Delivered" is a
+ *  return, not a sale, and must never render as a success. */
+function trackingBadge(result) {
+    if (result.is_rto) return `<span class="badge badge-danger">RTO — Returned</span>`;
+    if (result.is_delivered) return '<span class="badge badge-success">Delivered</span>';
+    if (result.tracking_status) return `<span class="badge badge-info">${escapeHtml(result.tracking_status)}</span>`;
+    return '<span class="badge badge-warning">Not tracked yet</span>';
+}
+
+function renderTrackResult(result) {
+    const box = document.getElementById('track-result');
+    const money = (v) => (v == null ? '-' : '₹' + Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    const dash = (v) => (v == null || v === '' ? '-' : escapeHtml(String(v)));
+
+    const rows = [
+        ['Order ID', `<span class="font-mono">${dash(result.order_id)}</span>`],
+        ['AWB', result.awb_number
+            ? `<span class="font-mono">${escapeHtml(result.awb_number)}</span>`
+            : '<span class="badge badge-warning">Not assigned yet</span>'],
+        ['Courier', dash(result.courier_name)],
+        ['Status', trackingBadge(result)],
+        ['Last update', dash(result.tracking_status_at)],
+        ['Location', dash(result.tracking_location)],
+        ['Freight', money(result.freight_amount)],
+        ['Synced to Amazon', result.synced_to_amazon
+            ? '<span class="badge badge-success">Yes</span>'
+            : '<span class="badge badge-warning">No</span>'],
+        ['Label printed', result.label_printed
+            ? '<span class="badge badge-success">Yes</span>'
+            : '<span class="badge badge-warning">No</span>'],
+    ];
+
+    let notice = '';
+    if (result.refresh_error) {
+        notice = `<div class="text-sm log-error" style="margin-bottom: var(--space-2);">${escapeHtml(result.refresh_error)}</div>`;
+    } else if (result.refreshed) {
+        notice = `<div class="text-sm log-success" style="margin-bottom: var(--space-2);">Refreshed from the courier just now.</div>`;
+    } else if (!result.tracking_status) {
+        notice = `<div class="text-sm text-muted" style="margin-bottom: var(--space-2);">No tracking recorded yet — use "Check with courier" to fetch it now.</div>`;
+    }
+
+    box.innerHTML = `
+        ${notice}
+        <div class="table-container">
+            <table class="data-table">
+                <tbody>
+                    ${rows.map(([label, value]) => `
+                        <tr>
+                            <td class="text-muted" style="width: 180px;">${escapeHtml(label)}</td>
+                            <td>${value}</td>
+                        </tr>`).join('')}
+                </tbody>
+            </table>
+        </div>
+        <div class="flex items-center gap-2 mt-2">
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-track-refresh">
+                Check with courier
+            </button>
+            ${result.awb_number ? `
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-track-print">
+                Reprint label
+            </button>` : ''}
+        </div>
+    `;
+    box.classList.remove('hidden');
+
+    const refreshBtn = document.getElementById('btn-track-refresh');
+    if (refreshBtn) refreshBtn.onclick = () => trackOrder(result.query, true);
+    const printBtn = document.getElementById('btn-track-print');
+    if (printBtn) printBtn.onclick = () => runCommand(`print-order ${result.awb_number}`);
+}
+
+function renderTrackMessage(message, isError = true) {
+    const box = document.getElementById('track-result');
+    box.innerHTML = `<div class="text-sm ${isError ? 'log-error' : 'text-muted'}">${escapeHtml(message)}</div>`;
+    box.classList.remove('hidden');
+}
+
+let trackLookupRunning = false;
+
+async function trackOrder(identifier = null, refresh = false) {
+    const input = document.getElementById('track-order-id');
+    const id = String(identifier != null ? identifier : input.value).trim();
+
+    if (!id) {
+        showToast('Please enter an order ID or AWB', 'error');
+        return;
+    }
+    if (!ID_PATTERN.test(id)) {
+        showToast('Invalid ID: only letters, numbers, dashes and underscores allowed', 'error');
+        return;
+    }
+    if (trackLookupRunning) return;
+    trackLookupRunning = true;
+
+    const box = document.getElementById('track-result');
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="text-sm text-muted">${refresh ? 'Checking with the courier…' : 'Looking up…'}</div>`;
+
+    try {
+        const url = refresh
+            ? `/api/track/${encodeURIComponent(id)}/refresh`
+            : `/api/track/${encodeURIComponent(id)}`;
+        const res = await fetch(url, {
+            method: refresh ? 'POST' : 'GET',
+            headers: apiHeaders(),
+        });
+        const data = await res.json();
+
+        if (!res.ok) {
+            renderTrackMessage(data.detail || `Lookup failed (${res.status})`);
+            return;
+        }
+        renderTrackResult(data);
+    } catch (e) {
+        console.error('Tracking lookup failed', e);
+        renderTrackMessage('Lookup failed. Check the server connection and try again.');
+    } finally {
+        trackLookupRunning = false;
+    }
+}
+
+/* --------------------------------------------------------------------------
    Loading / empty state helpers
    -------------------------------------------------------------------------- */
 function renderSkeletonRows(tbody, cols) {

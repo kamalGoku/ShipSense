@@ -193,3 +193,93 @@ def test_phase_confirm_amazon_orders_filter():
 
     confirm.assert_called_once()
     assert confirm.call_args.kwargs["amazon_order_id"] == "402-2"
+
+
+# ──────────────────────────────────────────────────
+# --track mode
+# ──────────────────────────────────────────────────
+
+def test_track_flag_runs_tracking_and_skips_sync_phases(mock_state, capsys):
+    with patch.object(sys, "argv", ["sync_awb.py", "--track"]), \
+         patch("sync_awb.load_state", return_value=mock_state), \
+         patch("sync_awb.sync_tracking", return_value={
+             "checked": 3, "updated": 3, "rto": 1, "delivered": 2, "unavailable": 0
+         }) as tracking, \
+         patch("sync_awb.auto_assign_couriers") as assign, \
+         patch("sync_awb.fetch_shiprocket_orders") as fetch, \
+         patch("sync_awb.confirm_shipment_api") as confirm, \
+         patch("sync_awb.SHIPROCKET_EMAIL", "test"), \
+         patch("sync_awb.SHIPROCKET_PASSWORD", "test"):
+        sync_awb.main()
+
+    tracking.assert_called_once()
+    assign.assert_not_called()
+    fetch.assert_not_called()
+    confirm.assert_not_called()
+
+    out = capsys.readouterr().out
+    assert "DELIVERY / RTO SUMMARY" in out
+    assert "RTO rate" in out
+
+
+def test_track_flag_does_not_require_amazon_credentials(mock_state):
+    """Tracking only talks to Shiprocket, so SP-API creds must not be needed."""
+    with patch.object(sys, "argv", ["sync_awb.py", "--track"]), \
+         patch("sync_awb.load_state", return_value=mock_state), \
+         patch("sync_awb.sync_tracking", return_value={}) as tracking, \
+         patch("sync_awb.SHIPROCKET_EMAIL", "test"), \
+         patch("sync_awb.SHIPROCKET_PASSWORD", "test"), \
+         patch.dict("os.environ", {"AMAZON_CLIENT_ID": "", "AMAZON_CLIENT_SECRET": "",
+                                   "AMAZON_REFRESH_TOKEN": ""}):
+        sync_awb.main()
+
+    tracking.assert_called_once()
+
+
+def test_track_flag_exits_without_shiprocket_credentials(mock_state):
+    with patch.object(sys, "argv", ["sync_awb.py", "--track"]), \
+         patch("sync_awb.load_state", return_value=mock_state), \
+         patch("sync_awb.sync_tracking") as tracking, \
+         patch("sync_awb.SHIPROCKET_EMAIL", ""), \
+         patch("sync_awb.SHIPROCKET_PASSWORD", ""):
+        with pytest.raises(SystemExit) as exc:
+            sync_awb.main()
+
+    assert exc.value.code == 1
+    tracking.assert_not_called()
+
+
+def test_track_flags_are_passed_through(mock_state):
+    with patch.object(sys, "argv",
+                      ["sync_awb.py", "--track", "--track-limit", "25",
+                       "--track-all", "--dry-run"]), \
+         patch("sync_awb.load_state", return_value=mock_state), \
+         patch("sync_awb.sync_tracking", return_value={}) as tracking, \
+         patch("sync_awb.SHIPROCKET_EMAIL", "test"), \
+         patch("sync_awb.SHIPROCKET_PASSWORD", "test"):
+        sync_awb.main()
+
+    kwargs = tracking.call_args.kwargs
+    assert kwargs["limit"] == 25
+    assert kwargs["refresh_settled"] is True
+    assert kwargs["dry_run"] is True
+
+
+def test_track_report_shows_rto_rows(mock_state, capsys):
+    from freight_db import FreightDB
+
+    db = FreightDB()
+    db.insert_freight("402-b", "2", "AWB-b", 60.0)
+    db.update_tracking("AWB-b", "RTO Initiated", is_rto=True)
+
+    with patch.object(sys, "argv", ["sync_awb.py", "--track"]), \
+         patch("sync_awb.load_state", return_value=mock_state), \
+         patch("sync_awb.sync_tracking", return_value={}), \
+         patch("sync_awb.SHIPROCKET_EMAIL", "test"), \
+         patch("sync_awb.SHIPROCKET_PASSWORD", "test"):
+        sync_awb.main()
+
+    out = capsys.readouterr().out
+    assert "RECENT RTOs" in out
+    assert "402-b" in out
+    assert "60.00" in out

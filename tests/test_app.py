@@ -10,6 +10,7 @@ from unittest.mock import patch, mock_open
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'server')))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+import config  # noqa: E402
 from app import app  # noqa: E402
 
 client = TestClient(app)
@@ -191,10 +192,11 @@ def test_pending_orders_api(mock_check_new_orders, mock_fetch_amazon_new_orders)
     orders = data["pending_orders"]
     assert len(orders) == 2
 
-    # Sorted by date descending (11:00 before 10:00)
-    assert orders[0]["source"] == "WooCommerce"
+    # Sorted by date descending (11:00 before 10:00). 'source' carries the
+    # configured platform key, not a hardcoded label.
+    assert orders[0]["source"] == config.WOO_PLATFORM_KEY
     assert orders[0]["order_id"] == "LIRIYA_123"
-    assert orders[1]["source"] == "Amazon"
+    assert orders[1]["source"] == config.AMAZON_PLATFORM_KEY
     assert orders[1]["order_id"] == "402-1234567-8901234"
 
 
@@ -214,3 +216,155 @@ def test_pending_orders_api_reports_errors(mock_check_new_orders, mock_fetch_ama
     data = response.json()
     assert len(data["pending_orders"]) == 1
     assert any("amazon" in e and "SP-API down" in e for e in data["errors"])
+
+
+# ──────────────────────────────────────────────────
+# /api/track — order id / AWB → AWB + tracking details
+# ──────────────────────────────────────────────────
+
+def _write_state(orders):
+    import app as app_mod
+    with open(app_mod.STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"last_sync": "2026-07-30T10:00:00+05:30", "orders": orders}, f)
+
+
+def _shipped_order(order_id="402-1234567-1234567", awb="AWB123", freight=62.5):
+    from freight_db import FreightDB
+    _write_state([{
+        "shiprocket_order_id": "100", "amazon_order_id": order_id,
+        "awb_number": awb, "courier_name": "Delhivery Surface",
+        "synced_to_amazon": True, "label_printed": True,
+    }])
+    FreightDB().insert_freight(order_id, "100", awb, freight)
+    return order_id, awb
+
+
+def test_track_returns_awb_and_tracking_for_order_id():
+    from freight_db import FreightDB
+    order_id, awb = _shipped_order()
+    FreightDB().update_tracking(awb, "Delivered", status_at="2026-07-29 12:00",
+                                location="Chennai", is_delivered=True)
+
+    res = client.get(f"/api/track/{order_id}")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["order_id"] == order_id
+    assert data["awb_number"] == awb
+    assert data["courier_name"] == "Delhivery Surface"
+    assert data["tracking_status"] == "Delivered"
+    assert data["tracking_location"] == "Chennai"
+    assert data["freight_amount"] == 62.5
+    assert data["is_delivered"] is True
+    assert data["is_rto"] is False
+    assert data["refreshed"] is False
+
+
+def test_track_accepts_awb_as_the_query():
+    from freight_db import FreightDB
+    order_id, awb = _shipped_order()
+    FreightDB().update_tracking(awb, "In Transit")
+
+    data = client.get(f"/api/track/{awb}").json()
+    assert data["order_id"] == order_id
+    assert data["awb_number"] == awb
+    assert data["tracking_status"] == "In Transit"
+
+
+def test_track_rto_order_is_not_reported_as_delivered():
+    """'RTO Delivered' must surface as a return, not a completed sale."""
+    from freight_db import FreightDB
+    order_id, awb = _shipped_order()
+    FreightDB().update_tracking(awb, "RTO Delivered", is_rto=True, is_delivered=True)
+
+    data = client.get(f"/api/track/{order_id}").json()
+    assert data["is_rto"] is True
+
+
+def test_track_order_with_no_tracking_yet():
+    """A shipped order that --track has not covered yet still resolves its AWB."""
+    order_id, awb = _shipped_order()
+
+    data = client.get(f"/api/track/{order_id}").json()
+    assert data["awb_number"] == awb
+    assert data["tracking_status"] is None
+    assert data["is_delivered"] is False
+
+
+def test_track_order_in_state_without_awb():
+    _write_state([{"shiprocket_order_id": "100", "amazon_order_id": "402-noawb",
+                   "awb_number": "No AWB"}])
+    data = client.get("/api/track/402-noawb").json()
+    assert data["awb_number"] is None
+    assert data["order_id"] == "402-noawb"
+
+
+def test_track_unknown_order_returns_404():
+    _write_state([])
+    res = client.get("/api/track/402-does-not-exist")
+    assert res.status_code == 404
+    assert "No shipment found" in res.json()["detail"]
+
+
+def test_track_rejects_malformed_identifier():
+    res = client.get("/api/track/..%2F..%2Fetc%2Fpasswd")
+    assert res.status_code in (400, 404)
+    if res.status_code == 400:
+        assert "Invalid" in res.json()["detail"]
+
+
+def test_track_refresh_polls_courier_and_persists():
+    order_id, awb = _shipped_order()
+
+    tracking = {"status": "RTO Initiated", "status_at": "2026-07-30 09:00",
+                "location": "Hub", "is_rto": True, "is_delivered": False}
+    with patch("shiprocket_api._get_api_token", return_value="tok"), \
+         patch("shiprocket_api.fetch_tracking", return_value=tracking):
+        res = client.post(f"/api/track/{order_id}/refresh")
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["refreshed"] is True
+    assert data["is_rto"] is True
+    assert data["tracking_status"] == "RTO Initiated"
+
+    # Persisted, so the plain GET now returns it too.
+    assert client.get(f"/api/track/{order_id}").json()["tracking_status"] == "RTO Initiated"
+
+
+def test_track_refresh_reports_courier_with_no_data():
+    order_id, _ = _shipped_order()
+    with patch("shiprocket_api._get_api_token", return_value="tok"), \
+         patch("shiprocket_api.fetch_tracking", return_value=None):
+        data = client.post(f"/api/track/{order_id}/refresh").json()
+
+    assert data["refreshed"] is False
+    assert "no tracking data" in data["refresh_error"].lower()
+
+
+def test_track_refresh_reports_auth_failure():
+    order_id, _ = _shipped_order()
+    with patch("shiprocket_api._get_api_token", return_value=None):
+        data = client.post(f"/api/track/{order_id}/refresh").json()
+
+    assert data["refreshed"] is False
+    assert "authentication failed" in data["refresh_error"].lower()
+
+
+def test_track_refresh_without_awb_does_not_call_courier():
+    _write_state([{"shiprocket_order_id": "100", "amazon_order_id": "402-noawb",
+                   "awb_number": "No AWB"}])
+    with patch("shiprocket_api.fetch_tracking") as poll:
+        data = client.post("/api/track/402-noawb/refresh").json()
+
+    poll.assert_not_called()
+    assert "No AWB assigned" in data["refresh_error"]
+
+
+def test_track_refresh_unknown_order_returns_404():
+    _write_state([])
+    assert client.post("/api/track/402-nope/refresh").status_code == 404
+
+
+def test_track_command_is_allowlisted():
+    import app as app_mod
+    assert app_mod.CMD_MAP["track"][-1] == "--track"

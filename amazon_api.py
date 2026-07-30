@@ -432,14 +432,18 @@ def fetch_order_finances(amazon_order_id: str) -> dict:
         return {
             "fees": total_amazon_fees,
             "refunds": total_refunds,
-            "fetched": (total_amazon_fees > 0 or total_refunds > 0)
+            # The call succeeded, so this is real data even when both totals are
+            # zero. Deriving the flag from the amounts instead would make a
+            # genuinely zero-fee order look unfetched and re-fetch it (with its
+            # throttle sleep) on every run, forever.
+            "fetched": True,
         }
     except Exception as e:
         # 404 typically means no financial events posted yet: real zeros.
         if (isinstance(e, requests.HTTPError)
                 and e.response is not None
                 and e.response.status_code == 404):
-            return {"fees": 0.0, "refunds": 0.0, "fetched": False}
+            return {"fees": 0.0, "refunds": 0.0, "fetched": True}
         # Log status code only, never the response body (PII).
         status = ""
         if isinstance(e, requests.HTTPError) and e.response is not None:

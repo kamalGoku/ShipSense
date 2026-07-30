@@ -456,6 +456,29 @@ function updateSummary(data) {
     document.getElementById('valCancelled').textContent = s.total_cancelled || 0;
     document.getElementById('valShipping').textContent = formatCurrency(s.total_shipping_cost);
     document.getElementById('valFees').textContent = formatCurrency(s.total_amazon_fees);
+    renderTrackingCard();
+}
+
+/**
+ * RTO card. Always all-time, never date-filtered: the tracking table is keyed
+ * by AWB with no order date, so filtering it by the selected range would show
+ * a number that does not match the range and cannot be reconciled.
+ */
+function renderTrackingCard() {
+    const el = document.getElementById('valRto');
+    const detail = document.getElementById('valRtoDetail');
+    if (!el || !detail) return;
+
+    const t = (window.dashboardData || {}).tracking || {};
+    if (!t.total_tracked) {
+        el.textContent = '0';
+        detail.textContent = 'Run tracking to populate';
+        return;
+    }
+
+    el.textContent = t.rto || 0;
+    detail.textContent =
+        `${t.rto_rate || 0}% of settled · ${formatCurrency(t.rto_freight_cost)} freight lost (all time)`;
 }
 
 function renderPlatformBreakdown(breakdown) {

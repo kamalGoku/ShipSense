@@ -12,6 +12,11 @@ from shiprocket_api import _get_api_token
 from logger import get_logger
 from freight_db import FreightDB
 from order_db import OrderDB
+from spapi_bulk import (
+    SpApiBulkUnavailable,
+    fetch_fee_estimates,
+    fetch_financial_events_range,
+)
 
 logger = get_logger(__name__)
 
@@ -234,6 +239,146 @@ def _finances_fetched(finances) -> bool:
     fees = finances.get('fees', finances.get('total_amazon_fees', 0.0))
     return bool(finances.get('fetched', fees != 0.0))
 
+def _bulk_finances_for_delta(order_db, delta_orders) -> dict:
+    """Sweep financialEvents once for the delta's date span.
+
+    Returns {order_id: {"fees", "refunds", "fetched"}} for orders Amazon has
+    posted events against, or {} if the sweep is disabled or unavailable. An
+    absent order is not an assertion of zero fees -- callers fall back to the
+    per-order path for anything missing.
+
+    The window starts at the earliest purchase date in the delta (bounded by
+    BULK_FINANCES_LOOKBACK_DAYS) because financial events post days after the
+    order, so a window keyed to the delta watermark alone would miss them.
+    """
+    if not config.USE_SPAPI_BULK_FINANCES or not delta_orders:
+        return {}
+
+    floor_dt = datetime.now(timezone.utc) - timedelta(
+        days=config.BULK_FINANCES_LOOKBACK_DAYS
+    )
+    floor_iso = floor_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Earliest created_at in the delta, clamped to the lookback floor.
+    created_dates = [
+        o["created_at"] for o in delta_orders if o.get("created_at")
+    ]
+    posted_after = max(min(created_dates), floor_iso) if created_dates else floor_iso
+
+    try:
+        return fetch_financial_events_range(posted_after)
+    except SpApiBulkUnavailable as e:
+        logger.info(f"ℹ️ Bulk finances sweep unavailable ({e}). Using per-order fetch.")
+    except Exception as e:
+        logger.warning(
+            f"⚠️ Bulk finances sweep failed ({type(e).__name__}). Using per-order fetch."
+        )
+    return {}
+
+
+def _orders_needing_fee_estimates(cached_orders) -> list:
+    """Amazon orders whose real fees have not posted, so fees must be estimated."""
+    pending = []
+    for order in cached_orders:
+        if order['platform'] != config.AMAZON_PLATFORM_KEY:
+            continue
+        if order['status'] == 'Canceled' or not order['items']:
+            continue
+        if _finances_fetched(order['finances'] or {}):
+            continue
+        pending.append(order)
+    return pending
+
+
+def _reference_unit_prices(orders) -> dict:
+    """Pick one reference unit price per SKU to request a fee estimate at.
+
+    Amazon prices fees per unit, but a SKU can appear at different prices across
+    orders (discounts, price changes). Requesting every distinct price would
+    collide in the batch response, which is keyed by SKU. Instead take the
+    highest unit price seen and scale results down per order in
+    _estimate_order_fees. Fees in India are predominantly percentage-based, so
+    linear scaling is a close approximation -- and results stay flagged as
+    estimates either way.
+    """
+    reference = {}
+    for order in orders:
+        for item in order['items']:
+            sku = item.get('sku')
+            quantity = int(item.get('quantity', 1)) or 1
+            price = float(item.get('price', 0.0))
+            if not sku or price <= 0:
+                continue
+            unit_price = price / quantity
+            if unit_price > reference.get(sku, 0.0):
+                reference[sku] = unit_price
+    return reference
+
+
+def _build_fee_estimate_map(cached_orders) -> dict:
+    """Fetch real Amazon fee estimates for SKUs whose orders lack posted fees.
+
+    Returns {sku: (reference_unit_price, fee_per_unit)}. Empty when disabled or
+    unavailable, in which case callers keep using ESTIMATED_AMAZON_FEE_RATE.
+    """
+    if not config.USE_SPAPI_FEE_ESTIMATES:
+        return {}
+
+    pending = _orders_needing_fee_estimates(cached_orders)
+    reference = _reference_unit_prices(pending)
+    if not reference:
+        return {}
+
+    try:
+        fees = fetch_fee_estimates(reference)
+    except SpApiBulkUnavailable as e:
+        logger.info(
+            f"ℹ️ SP-API fee estimates unavailable ({e}). "
+            f"Falling back to the flat {config.ESTIMATED_AMAZON_FEE_RATE:.0%} rate."
+        )
+        return {}
+    except Exception as e:
+        logger.warning(
+            f"⚠️ SP-API fee estimates failed ({type(e).__name__}). "
+            f"Falling back to the flat {config.ESTIMATED_AMAZON_FEE_RATE:.0%} rate."
+        )
+        return {}
+
+    return {
+        sku: (reference[sku], fee)
+        for sku, fee in fees.items()
+        if sku in reference and reference[sku] > 0
+    }
+
+
+def _estimate_order_fees(items, fee_estimates) -> float | None:
+    """Estimate an order's total Amazon fees from per-SKU estimates.
+
+    Scales each SKU's estimate from its reference price to this order's actual
+    unit price. Returns None if any line item has no estimate, so the caller
+    falls back to the flat rate for the whole order rather than mixing a real
+    estimate with a guess.
+    """
+    if not fee_estimates:
+        return None
+
+    total = 0.0
+    for item in items:
+        sku = item.get('sku')
+        entry = fee_estimates.get(sku)
+        if not entry:
+            return None
+        reference_price, fee_per_unit = entry
+        quantity = int(item.get('quantity', 1)) or 1
+        price = float(item.get('price', 0.0))
+        if price <= 0:
+            return None
+        unit_price = price / quantity
+        total += fee_per_unit * (unit_price / reference_price) * quantity
+
+    return round(total, 2)
+
+
 def _build_awb_index(sync_state) -> dict:
     """Index sync_state entries by channel order id for O(1) AWB lookup.
 
@@ -278,6 +423,10 @@ def _sync_amazon_to_db(order_db) -> None:
 
     logger.info(f"📦 Found {len(amazon_orders_delta)} Amazon orders to update.")
 
+    # One date-ranged sweep up front; each order it covers skips a 2s-throttled
+    # per-order finances call below.
+    bulk_finances = _bulk_finances_for_delta(order_db, amazon_orders_delta)
+
     failed_order_ids = []
     for order in amazon_orders_delta:
         amz_id = order['amazon_order_id']
@@ -301,8 +450,13 @@ def _sync_amazon_to_db(order_db) -> None:
             # 'fetched' flag distinguishes genuinely-zero-fee orders from
             # never-fetched ones, so zeros are not re-fetched every run.
             if not is_cancelled and not _finances_fetched(finances):
-                time.sleep(2)  # 0.5 req/s limit
-                finances = fetch_order_finances(amz_id)
+                swept = bulk_finances.get(amz_id)
+                if swept is not None:
+                    # Covered by the bulk sweep: no per-order call, no sleep.
+                    finances = dict(swept)
+                else:
+                    time.sleep(2)  # 0.5 req/s limit
+                    finances = fetch_order_finances(amz_id)
 
             if finances is None:
                 finances = {}
@@ -363,6 +517,16 @@ def _sync_woocommerce_to_db(order_db) -> None:
 
             line_items = woo_order.get("line_items", [])
 
+            woo_finances = {
+                "gateway": woo_order.get("payment_method_title", woo_order.get("payment_method", "Unknown"))
+            }
+            # Only store 'total' when WooCommerce actually sent one. Defaulting
+            # it to "0.0" would win over the line-item fallback in
+            # _normalize_woo_order() and silently zero the order's revenue.
+            woo_total = woo_order.get("total")
+            if woo_total is not None:
+                woo_finances["total"] = woo_total
+
             order_db.upsert_order(
                 order_id=woo_id,
                 platform=config.WOO_PLATFORM_KEY,
@@ -370,10 +534,7 @@ def _sync_woocommerce_to_db(order_db) -> None:
                 created_at=created_at,
                 updated_at=updated_at,
                 items=line_items,
-                finances={
-                    "total": woo_order.get("total", "0.0"),
-                    "gateway": woo_order.get("payment_method_title", woo_order.get("payment_method", "Unknown"))
-                }
+                finances=woo_finances
             )
         except Exception as e:
             logger.error(f"❌ Failed to process WooCommerce order {woo_id}: {e}")
@@ -387,8 +548,15 @@ def _sync_woocommerce_to_db(order_db) -> None:
     else:
         order_db.set_last_synced_timestamp(new_timestamp, "woocommerce")
 
-def _normalize_amazon_order(order, product_costs, freight_costs, awb_index) -> dict:
-    """Convert a cached Amazon order row into the canonical order dict."""
+def _normalize_amazon_order(order, product_costs, freight_costs, awb_index,
+                            fee_estimates=None) -> dict:
+    """Convert a cached Amazon order row into the canonical order dict.
+
+    fee_estimates is the optional {sku: (reference_price, fee_per_unit)} map from
+    _build_fee_estimate_map. When an order's real fees have not posted, it is
+    used in preference to the flat ESTIMATED_AMAZON_FEE_RATE. Either way the
+    order is flagged fees_estimated=True.
+    """
     amz_id = order['order_id']
     status = order['status']
     created_at = order['created_at']
@@ -429,9 +597,15 @@ def _normalize_amazon_order(order, product_costs, freight_costs, awb_index) -> d
         fees = abs(finances.get('fees', finances.get('total_amazon_fees', 0.0)))
         refunds = abs(finances.get('refunds', finances.get('total_refunds', 0.0)))
         if not _finances_fetched(finances) and sale_price > 0.0:
-            # Real fees unavailable: estimate and flag it in the output.
-            fees = round(sale_price * config.ESTIMATED_AMAZON_FEE_RATE, 2)
+            # Real fees unavailable: estimate and flag it in the output. Prefer
+            # Amazon's own per-SKU estimate over the flat rate when we have one.
+            estimated = _estimate_order_fees(items, fee_estimates)
+            fees = (estimated if estimated is not None
+                    else round(sale_price * config.ESTIMATED_AMAZON_FEE_RATE, 2))
             fees_estimated = True
+            canonical["fee_estimate_source"] = (
+                "spapi" if estimated is not None else "flat_rate"
+            )
 
     ship_cost = _lookup_ship_cost(freight_costs, awb_index, [amz_id])
 
@@ -583,8 +757,12 @@ def sync_data():
     all_cached_orders = order_db.get_all_orders()
     awb_index = _build_awb_index(sync_state)
 
+    # Real Amazon fee estimates for orders whose actual fees have not posted.
+    fee_estimates = _build_fee_estimate_map(all_cached_orders)
+
     normalized_orders = [
-        _normalize_amazon_order(o, product_costs, freight_costs, awb_index)
+        _normalize_amazon_order(o, product_costs, freight_costs, awb_index,
+                                fee_estimates)
         for o in all_cached_orders if o['platform'] == config.AMAZON_PLATFORM_KEY
     ] + [
         _normalize_woo_order(o, product_costs, freight_costs, awb_index)
@@ -658,7 +836,10 @@ def sync_data():
             "shipping_cost": o["shipping_cost"],
             "refunds": o["refunds"],
             "profit": o["profit"],
-            "fees_estimated": o["fees_estimated"]
+            "fees_estimated": o["fees_estimated"],
+            # "spapi" (Amazon's own estimate) or "flat_rate"; absent when fees
+            # are the real posted values.
+            "fee_estimate_source": o.get("fee_estimate_source")
         })
 
     # Combined summary totals
@@ -690,7 +871,10 @@ def sync_data():
         "platform_breakdown": platform_breakdown,
         "monthly": list(monthly_data.values()),
         "products": list(products_data.values()),
-        "orders": orders_data
+        "orders": orders_data,
+        # Delivery outcomes from freight_data.db, populated by
+        # `sync_awb.py --track`. Empty counts until that has run at least once.
+        "tracking": FreightDB().get_tracking_summary(),
     }
 
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
