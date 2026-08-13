@@ -1,3 +1,4 @@
+import time
 import requests
 import re
 import os
@@ -665,22 +666,31 @@ def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id
         logger.debug(f"📥 Would download invoice into {would_path} (dry-run)")
         return would_path
 
-    # 1. Generate Invoice
+    # 1. Generate Invoice — retry up to 3 times with back-off.
+    # Shiprocket's invoice record may not exist immediately after AWB assignment.
     payload = {"ids": [shipment_id]}
-    try:
-        resp = requests.post(
-            f"{API_BASE}/external/orders/print/invoice",
-            headers=headers,
-            json=payload,
-            timeout=60
-        )
-    except requests.exceptions.RequestException as e:
-        logger.error(f"❌ Invoice generation request failed: {e}")
-        return None
+    resp = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(
+                f"{API_BASE}/external/orders/print/invoice",
+                headers=headers,
+                json=payload,
+                timeout=60
+            )
+        except requests.exceptions.RequestException as e:
+            logger.error(f"❌ Invoice generation request failed: {e}")
+            return None
 
-    if resp.status_code != 200:
-        logger.error(f"❌ Invoice generation failed ({_safe_error_snippet(resp)})")
-        return None
+        if resp.status_code == 200:
+            break
+
+        if resp.status_code == 404 and attempt < 3:
+            logger.warning(f"⏳ Invoice not ready yet for {amazon_order_id} (attempt {attempt}/3), retrying in 3s...")
+            time.sleep(3)
+        else:
+            logger.error(f"❌ Invoice generation failed ({_safe_error_snippet(resp)})")
+            return None
 
     invoice_url = resp.json().get("invoice_url")
     if not invoice_url:
