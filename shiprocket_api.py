@@ -311,7 +311,7 @@ def auto_assign_couriers(email: str, password: str,
             if dry_run:
                 _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
                 if channel_name == config.AMAZON_CHANNEL_NAME:
-                    _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
+                    _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True, sr_order_id=order_id)
                 _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
                 awb_assigned = True  # Mock success
                 break
@@ -346,7 +346,7 @@ def auto_assign_couriers(email: str, password: str,
                     logger.info(f"✅ Successfully assigned {chosen_name}. AWB: {awb}")
                     _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id))
                     if channel_name == config.AMAZON_CHANNEL_NAME:
-                        _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=False)
+                        _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=False, sr_order_id=order_id)
                     _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run)
                     awb_assigned = True
                     break
@@ -650,7 +650,7 @@ def _generate_and_download_label(token: str, shipment_id: int, amazon_order_id: 
 
 
 
-def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id: str, dry_run: bool = False) -> str | None:
+def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id: str, dry_run: bool = False, sr_order_id: int | None = None) -> str | None:
     """
     Calls Shiprocket API to generate an invoice and downloads it locally.
     Returns the downloaded file path on success, None on failure.
@@ -666,11 +666,21 @@ def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id
         logger.debug(f"📥 Would download invoice into {would_path} (dry-run)")
         return would_path
 
-    # 1. Generate Invoice — retry up to 3 times with back-off.
+    # 1. Generate Invoice — retry up to 5 times with back-off.
     # Shiprocket's invoice record may not exist immediately after AWB assignment.
-    payload = {"ids": [shipment_id]}
+    # On attempt 3+ we also try passing the Shiprocket order_id instead of the
+    # shipment_id, because the endpoint accepts either but sometimes only resolves
+    # with the order_id shortly after AWB assignment.
+    MAX_ATTEMPTS = 5
+    RETRY_DELAY  = 5  # seconds
     resp = None
-    for attempt in range(1, 4):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        # From attempt 3 onwards, prefer sr_order_id if we have one.
+        id_to_use = shipment_id
+        if attempt >= 3 and sr_order_id is not None:
+            id_to_use = sr_order_id
+            logger.debug(f"🔄 Switching invoice ID to sr_order_id={sr_order_id} for attempt {attempt}")
+        payload = {"ids": [id_to_use]}
         try:
             resp = requests.post(
                 f"{API_BASE}/external/orders/print/invoice",
@@ -685,9 +695,9 @@ def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id
         if resp.status_code == 200:
             break
 
-        if resp.status_code == 404 and attempt < 3:
-            logger.warning(f"⏳ Invoice not ready yet for {amazon_order_id} (attempt {attempt}/3), retrying in 3s...")
-            time.sleep(3)
+        if resp.status_code == 404 and attempt < MAX_ATTEMPTS:
+            logger.warning(f"⏳ Invoice not ready yet for {amazon_order_id} (attempt {attempt}/{MAX_ATTEMPTS}), retrying in {RETRY_DELAY}s...")
+            time.sleep(RETRY_DELAY)
         else:
             logger.error(f"❌ Invoice generation failed ({_safe_error_snippet(resp)})")
             return None
@@ -940,7 +950,7 @@ def download_label_for_specific_order(email: str, password: str, shiprocket_orde
         int(shiprocket_order_id)  # validate it's numeric; raises ValueError for WooCommerce IDs
         # If it's a valid integer, and not a Liriya/WooCommerce order
         if "LIRIYA" not in str(amazon_order_id):
-            _generate_and_download_invoice(token, sid, amazon_order_id, dry_run)
+            _generate_and_download_invoice(token, sid, amazon_order_id, dry_run, sr_order_id=int(shiprocket_order_id))
     except ValueError:
         pass
     
