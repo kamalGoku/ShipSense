@@ -240,6 +240,78 @@ def test_sync_data_first_run_woo_orders_in_same_run_output():
     assert out["summary"]["total_revenue"] == 600.0
 
 
+THIRAL_ENV = {
+    'THIRAL_WOOCOMMERCE_STORE_URL': 'https://thiral.example',
+    'THIRAL_WOOCOMMERCE_CONSUMER_KEY': 'tk',
+    'THIRAL_WOOCOMMERCE_CONSUMER_SECRET': 'ts',
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_thiral_credentials(monkeypatch):
+    """Keep tests hermetic: a developer's real THIRAL_WOOCOMMERCE_* keys from
+    .env must not make every sync test fetch Thiral too."""
+    for var in THIRAL_ENV:
+        monkeypatch.delenv(var, raising=False)
+
+
+def _woo_order(order_id, total):
+    return {
+        "id": order_id, "status": "completed",
+        "date_created": "2026-05-20T12:00:00", "date_modified": "2026-05-20T12:00:00",
+        "line_items": [{"sku": "SKU1", "quantity": 1, "price": total,
+                        "total": total, "name": "Item 1"}],
+    }
+
+
+def test_sync_data_thiral_order_does_not_collide_with_liriya_order_number():
+    """Liriya #9310 and Thiral #9310 are different orders; both must be kept."""
+    def fake_fetch(days_back=None, modified_after=None, env_prefix=""):
+        return [_woo_order(9310, "900.00" if env_prefix else "600.00")]
+
+    out = None
+    with patch.dict('os.environ', THIRAL_ENV), \
+         patch("sync_dashboard.fetch_amazon_all_orders", return_value=[]), \
+         patch("sync_dashboard.fetch_woocommerce_orders", side_effect=fake_fetch), \
+         patch("sync_dashboard.fetch_api_freight_costs", return_value={}), \
+         patch("sync_dashboard.time.sleep"):
+        sync_data()
+    out = _read_output()
+
+    by_platform = {o["platform"]: o for o in out["orders"]}
+    assert by_platform[config.WOO_PLATFORM_KEY]["amazon_order_id"] == "9310"
+    assert by_platform[config.WOO_PLATFORM_KEY]["sale_price"] == 600.0
+    assert by_platform[config.THIRAL_PLATFORM_KEY]["amazon_order_id"] == "THIRAL_9310"
+    assert by_platform[config.THIRAL_PLATFORM_KEY]["sale_price"] == 900.0
+    assert out["summary"]["total_revenue"] == 1500.0
+    assert out["platform_breakdown"][config.THIRAL_PLATFORM_KEY]["orders"] == 1
+    assert OrderDB().get_last_synced_timestamp("woocommerce_thiral") is not None
+
+
+def test_sync_data_skips_thiral_without_credentials(monkeypatch):
+    for var in THIRAL_ENV:
+        monkeypatch.delenv(var, raising=False)
+    out = _run_sync(woo_orders=[_woo_order(9310, "600.00")])
+    assert config.THIRAL_PLATFORM_KEY not in out["platform_breakdown"]
+    assert OrderDB().get_last_synced_timestamp("woocommerce_thiral") is None
+
+
+@patch('sync_dashboard.requests.get')
+def test_fetch_woocommerce_orders_uses_prefixed_credentials(mock_get):
+    mock_get.return_value = MagicMock(status_code=200, json=lambda: [])
+    with patch.dict('os.environ', THIRAL_ENV):
+        fetch_woocommerce_orders(env_prefix="THIRAL_")
+    assert mock_get.call_args.args[0] == "https://thiral.example/wp-json/wc/v3/orders"
+    assert mock_get.call_args.kwargs["auth"].username == "tk"
+
+
+def test_fetch_woocommerce_orders_prefixed_raises_without_credentials(monkeypatch):
+    for var in THIRAL_ENV:
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(ValueError, match="THIRAL_WOOCOMMERCE"):
+        fetch_woocommerce_orders(env_prefix="THIRAL_")
+
+
 def test_sync_data_renders_cached_data_when_amazon_fetch_fails():
     # Pre-populate the cache with an already-synced order
     OrderDB().upsert_order(

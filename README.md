@@ -40,7 +40,7 @@ flowchart TD
 ## Setup
 
 ```bash
-cd /Users/kamal/Desktop/shiprocketAgent
+cd /Users/kamal/Desktop/ShipSense
 
 # Create virtual environment
 python3 -m venv venv
@@ -113,6 +113,7 @@ Processes non-Amazon orders specifically from the `LIRIYA (WOOCOMMERCE)` channel
 - `python sync_awb.py --print-order <ID>`: Force download and print a label for a specific Amazon Order ID, Shiprocket Order ID, or AWB. Skips syncing.
 - `python sync_awb.py --amazon --orders <ID1>,<ID2>`: Selectively process specific Amazon orders in a batch instead of all pending orders.
 - `python sync_awb.py --liriya --orders <ID1>,<ID2>`: Selectively process specific WooCommerce orders.
+- `python sync_awb.py --thiral [--orders <ID1>,<ID2>]`: Same flow for the Thiral WooCommerce channel (`THIRAL (THIRAL)`).
 
 ---
 

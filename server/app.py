@@ -49,7 +49,20 @@ app = FastAPI(title="ShipSense UI")
 # Ensure static dir exists
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+class RevalidatingStaticFiles(StaticFiles):
+    """Static files that browsers must revalidate (ETag) on every load.
+
+    Without a Cache-Control header browsers cache JS/CSS heuristically, so a
+    tab could keep running an outdated script.js after an upgrade (e.g. routing
+    a new channel's orders to the wrong sync command)."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", RevalidatingStaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ──────────────────────────────────────────────────
@@ -137,10 +150,17 @@ def sse_error_response(message: str, code: int = 1) -> StreamingResponse:
 CMD_MAP = {
     "amazon": [sys.executable, "sync_awb.py", "--amazon"],
     "liriya": [sys.executable, "sync_awb.py", "--liriya"],
+    "thiral": [sys.executable, "sync_awb.py", "--thiral"],
     "check-new": [sys.executable, "sync_awb.py", "--check-new"],
     "dry-run": [sys.executable, "sync_awb.py", "--dry-run"],
     "sync-dashboard": [sys.executable, "sync_dashboard.py"],
     "track": [sys.executable, "sync_awb.py", "--track"],
+}
+# "Sync selected orders" commands and the sync_awb.py channel flag each maps to.
+SELECTED_SYNC_FLAGS = {
+    "sync-selected-amazon": "--amazon",
+    "sync-selected-liriya": "--liriya",
+    "sync-selected-thiral": "--thiral",
 }
 # Order / AWB identifiers: alphanumeric plus dashes and underscores.
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -218,13 +238,13 @@ async def run_command_stream(request: Request):
         if not ORDER_ID_RE.match(target_id):
             return sse_error_response(f"Invalid print-order ID '{target_id}'")
         process_cmd = [sys.executable, "sync_awb.py", "--print-order", target_id]
-    elif cmd in ("sync-selected-amazon", "sync-selected-liriya"):
+    elif cmd in SELECTED_SYNC_FLAGS:
         if not orders:
             return sse_error_response("Error: Missing orders parameter")
         cleaned = validate_order_ids(str(orders))
         if cleaned is None:
             return sse_error_response("Error: Invalid orders parameter")
-        flag = "--amazon" if cmd == "sync-selected-amazon" else "--liriya"
+        flag = SELECTED_SYNC_FLAGS[cmd]
         process_cmd = [sys.executable, "sync_awb.py", flag, "--orders", cleaned]
     elif cmd in CMD_MAP:
         process_cmd = CMD_MAP[cmd]
@@ -479,7 +499,7 @@ async def get_pending_orders_api():
             errors.append(f"{name}: {e}")
             return []
 
-    amz_orders, sr_woo_orders = await asyncio.gather(
+    amz_orders, sr_woo_orders, sr_thiral_orders = await asyncio.gather(
         guarded("amazon", fetch_amazon_new_orders),
         guarded(
             "woocommerce",
@@ -487,6 +507,13 @@ async def get_pending_orders_api():
             os.getenv("SHIPROCKET_EMAIL"),
             os.getenv("SHIPROCKET_PASSWORD"),
             config.WOO_CHANNEL_NAME,
+        ),
+        guarded(
+            "thiral",
+            check_new_orders,
+            os.getenv("SHIPROCKET_EMAIL"),
+            os.getenv("SHIPROCKET_PASSWORD"),
+            config.THIRAL_CHANNEL_NAME,
         ),
     )
 
@@ -503,66 +530,74 @@ async def get_pending_orders_api():
             "order_type": "COD" if o.get("cod") == 1 else "Prepaid",
         })
 
-    # Fetch WooCommerce payment gateways and items from orders DB cache
-    woo_order_ids = [str(o.get("channel_order_id") or o.get("id")) for o in sr_woo_orders or []]
-    woo_extra = {}
-    if woo_order_ids:
-        try:
-            # Via config so ORDERS_DB_PATH is honored, like order_db.py.
-            with sqlite3.connect(config.ORDERS_DB_PATH) as conn:
-                cursor = conn.cursor()
-                placeholders = ",".join(["?"] * len(woo_order_ids))
-                cursor.execute(f"SELECT order_id, finances_json, items_json FROM orders WHERE order_id IN ({placeholders})", woo_order_ids)
-                for row in cursor.fetchall():
-                    extra = {"gateway": "WooCommerce", "items": "N/A"}
-                    if row[1]:
-                        finances = json.loads(row[1])
-                        extra["gateway"] = finances.get("gateway", "WooCommerce")
-                    if row[2]:
-                        items = json.loads(row[2])
-                        total_qty = sum(item.get("quantity", 1) for item in items)
-                        extra["items"] = str(total_qty)
-                    woo_extra[str(row[0])] = extra
-        except sqlite3.OperationalError as e:
-            # A missing cache (no dashboard sync has run yet) is not an error:
-            # enrichment is optional and the Shiprocket fallback below covers
-            # every field. Surfacing it would show a scary DB error on a fresh
-            # install. Anything else still gets reported.
-            if "no such table" not in str(e):
+    def add_woo_orders(sr_orders, source, db_id_prefix=""):
+        """Enrich one Woo-style channel's Shiprocket orders and append them to pending.
+
+        db_id_prefix maps a store order number to its orders_data.db key (Thiral
+        ids are stored as THIRAL_<n>); the id shown/used by the UI stays bare."""
+        woo_order_ids = [str(o.get("channel_order_id") or o.get("id")) for o in sr_orders or []]
+        woo_extra = {}
+        if woo_order_ids:
+            try:
+                # Via config so ORDERS_DB_PATH is honored, like order_db.py.
+                with sqlite3.connect(config.ORDERS_DB_PATH) as conn:
+                    cursor = conn.cursor()
+                    db_ids = [f"{db_id_prefix}{i}" for i in woo_order_ids]
+                    placeholders = ",".join(["?"] * len(db_ids))
+                    cursor.execute(f"SELECT order_id, finances_json, items_json FROM orders WHERE order_id IN ({placeholders})", db_ids)
+                    for row in cursor.fetchall():
+                        extra = {"gateway": "WooCommerce", "items": "N/A"}
+                        if row[1]:
+                            finances = json.loads(row[1])
+                            extra["gateway"] = finances.get("gateway", "WooCommerce")
+                        if row[2]:
+                            items = json.loads(row[2])
+                            total_qty = sum(item.get("quantity", 1) for item in items)
+                            extra["items"] = str(total_qty)
+                        woo_extra[str(row[0]).removeprefix(db_id_prefix)] = extra
+            except sqlite3.OperationalError as e:
+                # A missing cache (no dashboard sync has run yet) is not an error:
+                # enrichment is optional and the Shiprocket fallback below covers
+                # every field. Surfacing it would show a scary DB error on a fresh
+                # install. Anything else still gets reported.
+                if "no such table" not in str(e):
+                    errors.append(f"DB Error: {e}")
+                else:
+                    logger.info("ℹ️  Orders cache not initialized yet; using Shiprocket fields for enrichment.")
+            except Exception as e:
                 errors.append(f"DB Error: {e}")
-            else:
-                logger.info("ℹ️  Orders cache not initialized yet; using Shiprocket fields for enrichment.")
-        except Exception as e:
-            errors.append(f"DB Error: {e}")
 
-    for o in sr_woo_orders or []:
-        woo_id = str(o.get("channel_order_id") or o.get("id"))
-        extra_data = woo_extra.get(woo_id, {})
-        
-        items_count = extra_data.get("items")
-        if not items_count or items_count == "N/A":
-            items_count = str(o.get("product_quantity", "N/A"))
-            
-        gateway = extra_data.get("gateway")
-        if not gateway or gateway == "WooCommerce":
-            method_title = o.get("others", {}).get("method_title")
-            payment_method = o.get("payment_method", "").upper()
-            if method_title:
-                gateway = method_title
-            elif payment_method:
-                gateway = payment_method
-            else:
-                gateway = "WooCommerce"
+        for o in sr_orders or []:
+            woo_id = str(o.get("channel_order_id") or o.get("id"))
+            extra_data = woo_extra.get(woo_id, {})
 
-        pending.append({
-            "source": config.WOO_PLATFORM_KEY,
-            "order_id": woo_id,
-            "status": o.get("status"),
-            "date": o.get("created_at"),
-            "items": items_count,
-            "gateway": gateway,
-            "order_type": "COD" if o.get("cod") == 1 else "Prepaid",
-        })
+            items_count = extra_data.get("items")
+            if not items_count or items_count == "N/A":
+                items_count = str(o.get("product_quantity", "N/A"))
+
+            gateway = extra_data.get("gateway")
+            if not gateway or gateway == "WooCommerce":
+                method_title = o.get("others", {}).get("method_title")
+                payment_method = o.get("payment_method", "").upper()
+                if method_title:
+                    gateway = method_title
+                elif payment_method:
+                    gateway = payment_method
+                else:
+                    gateway = "WooCommerce"
+
+            pending.append({
+                "source": source,
+                "order_id": woo_id,
+                "status": o.get("status"),
+                "date": o.get("created_at"),
+                "items": items_count,
+                "gateway": gateway,
+                "order_type": "COD" if o.get("cod") == 1 else "Prepaid",
+            })
+
+    add_woo_orders(sr_woo_orders, config.WOO_PLATFORM_KEY)
+    add_woo_orders(sr_thiral_orders, config.THIRAL_PLATFORM_KEY, config.THIRAL_STATE_PREFIX)
 
     # Sort by date descending using a tolerant parser (dates arrive in mixed formats)
     pending.sort(key=lambda x: _parse_order_date(x.get("date")), reverse=True)

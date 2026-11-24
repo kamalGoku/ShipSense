@@ -366,9 +366,12 @@ async function fetchState() {
                 ? '<span class="badge badge-success">Yes</span>'
                 : '<span class="badge badge-warning">No</span>';
 
-            const channel = order.amazon_order_id && order.amazon_order_id.startsWith('LIRIYA')
-                ? 'WooCommerce'
-                : 'Amazon';
+            const orderId = order.amazon_order_id || '';
+            const channel = orderId.startsWith('THIRAL')
+                ? 'Thiral'
+                : orderId.startsWith('LIRIYA')
+                    ? 'WooCommerce'
+                    : 'Amazon';
 
             tr.innerHTML = `
                 <td class="font-mono">${escapeHtml(order.amazon_order_id || '-')}</td>
@@ -488,7 +491,11 @@ function runSelectedSync() {
     if (checked.length === 0) return;
 
     const amazonIds = checked.filter(cb => cb.dataset.source.toLowerCase().includes('amazon')).map(cb => cb.value);
-    const wooIds = checked.filter(cb => !cb.dataset.source.toLowerCase().includes('amazon')).map(cb => cb.value);
+    const thiralIds = checked.filter(cb => cb.dataset.source.toLowerCase().includes('thiral')).map(cb => cb.value);
+    const wooIds = checked.filter(cb => {
+        const src = cb.dataset.source.toLowerCase();
+        return !src.includes('amazon') && !src.includes('thiral');
+    }).map(cb => cb.value);
 
     const commandsToRun = [];
     if (amazonIds.length > 0) {
@@ -496,6 +503,10 @@ function runSelectedSync() {
     }
     if (wooIds.length > 0) {
         commandsToRun.push({ cmd: 'sync-selected-liriya', orders: wooIds.join(',') });
+    }
+
+    if (thiralIds.length > 0) {
+        commandsToRun.push({ cmd: 'sync-selected-thiral', orders: thiralIds.join(',') });
     }
 
     if (commandsToRun.length === 0) return;

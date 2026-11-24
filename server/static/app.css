@@ -928,6 +928,11 @@ select.input {
   color: #A35A05;
 }
 
+.badge-platform-thiral {
+  background-color: var(--success-bg, var(--muted));
+  color: var(--success, var(--text-muted));
+}
+
 /* ---- Filter section --------------------------------------------------------- */
 .filter-section {
   background-color: var(--surface);

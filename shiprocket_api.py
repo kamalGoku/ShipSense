@@ -262,6 +262,7 @@ def auto_assign_couriers(email: str, password: str,
 
     for o in new_amazon_orders:
         order_id = o.get("id")
+        label_id = config.label_order_id(channel_name, o.get("channel_order_id", order_id))
         status = str(o.get("status", "")).upper()
         shipments = o.get("shipments", [])
         if not shipments:
@@ -272,7 +273,7 @@ def auto_assign_couriers(email: str, password: str,
 
         if status in ["AWB ASSIGNED", "READY TO SHIP"]:
             logger.info(f"⚡ Order {order_id} is already assigned (Status: {status}). Scheduling pickup...")
-            _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run)
+            _schedule_pickup(token, shipment_id, label_id, dry_run)
             continue
 
         logger.debug(f"🔍 Checking serviceability for Order {order_id} (Shipment {shipment_id})...")
@@ -300,7 +301,7 @@ def auto_assign_couriers(email: str, password: str,
             logger.warning(f"⚠️  None of the preferred couriers are available for {order_id}. Skipping.")
             continue
 
-        _log_courier_choice(o.get("channel_order_id", order_id), ranked, is_cod)
+        _log_courier_choice(label_id, ranked, is_cod)
 
         awb_assigned = False
         for candidate in ranked:
@@ -309,10 +310,10 @@ def auto_assign_couriers(email: str, password: str,
             logger.debug(f"✨ Attempting {chosen_name} (ID: {chosen_id})..." + ("" if not dry_run else " (dry-run)"))
 
             if dry_run:
-                _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
+                _generate_and_download_label(token, shipment_id, label_id, dry_run=True)
                 if channel_name == config.AMAZON_CHANNEL_NAME:
-                    _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True, sr_order_id=order_id)
-                _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run=True)
+                    _generate_and_download_invoice(token, shipment_id, label_id, dry_run=True, sr_order_id=order_id)
+                _schedule_pickup(token, shipment_id, label_id, dry_run=True)
                 awb_assigned = True  # Mock success
                 break
 
@@ -344,10 +345,10 @@ def auto_assign_couriers(email: str, password: str,
 
                 if awb:
                     logger.info(f"✅ Successfully assigned {chosen_name}. AWB: {awb}")
-                    _generate_and_download_label(token, shipment_id, o.get("channel_order_id", order_id))
+                    _generate_and_download_label(token, shipment_id, label_id)
                     if channel_name == config.AMAZON_CHANNEL_NAME:
-                        _generate_and_download_invoice(token, shipment_id, o.get("channel_order_id", order_id), dry_run=False, sr_order_id=order_id)
-                    _schedule_pickup(token, shipment_id, o.get("channel_order_id", order_id), dry_run)
+                        _generate_and_download_invoice(token, shipment_id, label_id, dry_run=False, sr_order_id=order_id)
+                    _schedule_pickup(token, shipment_id, label_id, dry_run)
                     awb_assigned = True
                     break
                 else:

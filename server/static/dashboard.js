@@ -123,7 +123,9 @@ function statusBadgeClass(status) {
 }
 
 function platformBadgeClass(platform) {
-    switch (String(platform || '').toLowerCase()) {
+    const key = String(platform || '').toLowerCase();
+    if (key.startsWith('thiral')) return 'badge-platform-thiral';
+    switch (key) {
         case 'amazon': return 'badge-platform-amazon';
         case 'woocommerce': return 'badge-platform-woo';
         default: return 'badge-neutral';

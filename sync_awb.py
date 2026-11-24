@@ -277,6 +277,15 @@ def _collect_label_folders() -> list[str]:
     return folders
 
 
+def _label_matches_orders(label_id: str, orders_list: list[str]) -> bool:
+    """True if a label file's order id matches a --orders entry.
+
+    Thiral labels are named THIRAL_<id> but users pass the bare store order
+    number, so the prefix is ignored when comparing."""
+    bare = label_id.removeprefix(config.THIRAL_STATE_PREFIX)
+    return label_id in orders_list or bare in orders_list
+
+
 def phase_print_labels(state: dict, args, print_order_target: dict | None = None) -> None:
     label_folders = _collect_label_folders()
     if not label_folders:
@@ -307,7 +316,7 @@ def phase_print_labels(state: dict, args, print_order_target: dict | None = None
         if print_order_target and amazon_order_id != print_order_target["amazon_order_id"]:
             continue
 
-        if args.orders_list and amazon_order_id not in args.orders_list:
+        if args.orders_list and not _label_matches_orders(amazon_order_id, args.orders_list):
             continue
 
         # Check if already printed
@@ -324,9 +333,14 @@ def phase_print_labels(state: dict, args, print_order_target: dict | None = None
         if print_image(img_path, size="A6"):
             if order_in_state:
                 mark_printed(state, amazon_order_id)
-            elif args.liriya:
+            elif args.liriya or args.thiral:
+                # Thiral label ids already carry THIRAL_; Liriya's get LIRIYA_.
+                state_prefix = (config.THIRAL_STATE_PREFIX if args.thiral
+                                else config.WOO_STATE_PREFIX)
+                sr_key = (amazon_order_id if amazon_order_id.startswith(state_prefix)
+                          else f"{state_prefix}{amazon_order_id}")
                 state["orders"].append({
-                    "shiprocket_order_id": f"{config.WOO_STATE_PREFIX}{amazon_order_id}",
+                    "shiprocket_order_id": sr_key,
                     "amazon_order_id": amazon_order_id,
                     "synced_to_amazon": True,
                     "label_printed": True,
@@ -377,6 +391,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Process ONLY '{config.WOO_CHANNEL_NAME}' orders "
                              f"(assign, download, print). Skips Amazon sync. "
                              f"Legacy alias for --channel '{config.WOO_CHANNEL_NAME}'.")
+    parser.add_argument("--thiral", action="store_true",
+                        help=f"Process ONLY '{config.THIRAL_CHANNEL_NAME}' orders "
+                             f"(assign, download, print). Skips Amazon sync. "
+                             f"Alias for --channel '{config.THIRAL_CHANNEL_NAME}'.")
     parser.add_argument("--orders", type=str,
                         help="Comma-separated list of order IDs to process")
     parser.add_argument("--track", action="store_true",
@@ -458,13 +476,23 @@ def main():
 
     # Resolve the channel: --channel wins, --liriya maps to the WooCommerce
     # channel, otherwise the configured Amazon channel.
+    if args.liriya and args.thiral:
+        logger.error("❌ --liriya and --thiral are mutually exclusive; run them one at a time.")
+        sys.exit(2)
+
     if args.channel:
         if args.channel == config.WOO_CHANNEL_NAME:
             args.liriya = True
+        elif args.channel == config.THIRAL_CHANNEL_NAME:
+            args.thiral = True
+    elif args.thiral:
+        args.channel = config.THIRAL_CHANNEL_NAME
     else:
         args.channel = config.WOO_CHANNEL_NAME if args.liriya else config.AMAZON_CHANNEL_NAME
 
-    if args.liriya:
+    # Woo-style channels bypass Amazon SP-API entirely.
+    args.woo_channel = args.liriya or args.thiral
+    if args.woo_channel:
         args.amazon = True
         args.skip_scrape = True
 
@@ -518,7 +546,7 @@ def main():
     logger.info(f"Time      : {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}")
 
     # ── Phase dispatch ───────────────────────────────────────────
-    if args.amazon and (not args.skip_scrape or args.liriya):
+    if args.amazon and (not args.skip_scrape or args.woo_channel):
         _run_phase("PHASE 0 (courier assignment)", phase_assign_couriers, args)
 
     if not args.skip_scrape:
@@ -526,7 +554,7 @@ def main():
     else:
         logger.info("⏭️  Skipping Shiprocket API fetch (--skip-scrape)")
 
-    if not args.liriya:
+    if not args.woo_channel:
         _run_phase("PHASE 2 (Amazon confirm)", phase_confirm_amazon, state, args)
 
     _run_phase("PHASE 3 (label printing)", phase_print_labels, state, args, print_order_target)

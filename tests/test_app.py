@@ -163,6 +163,34 @@ def test_static_pages_not_behind_token(monkeypatch):
 
 # ── /api/pending-orders ─────────────────────────────────────────────────
 
+def _per_channel(by_channel):
+    """check_new_orders stand-in returning a canned list per Shiprocket channel."""
+    return lambda email, password, channel: by_channel.get(channel, [])
+
+
+@patch('app.fetch_amazon_new_orders')
+@patch('app.check_new_orders')
+def test_pending_orders_api_includes_thiral(mock_check_new_orders, mock_fetch_amazon_new_orders):
+    """Thiral orders are fetched from their own Shiprocket channel and tagged
+    with the Thiral platform key; the bare store order id is what the UI sends back."""
+    mock_fetch_amazon_new_orders.return_value = []
+    mock_check_new_orders.side_effect = _per_channel({
+        config.WOO_CHANNEL_NAME: [
+            {"channel_order_id": "9274", "status": "NEW", "created_at": "2026-05-17T10:00:00Z"}],
+        config.THIRAL_CHANNEL_NAME: [
+            {"channel_order_id": "9274", "status": "NEW", "created_at": "2026-05-17T11:00:00Z",
+             "payment_method": "cod", "cod": 1, "product_quantity": 3}],
+    })
+
+    data = client.get("/api/pending-orders").json()
+    assert "errors" not in data
+    by_source = {o["source"]: o for o in data["pending_orders"]}
+    assert set(by_source) == {config.WOO_PLATFORM_KEY, config.THIRAL_PLATFORM_KEY}
+    assert by_source[config.THIRAL_PLATFORM_KEY]["order_id"] == "9274"
+    assert by_source[config.THIRAL_PLATFORM_KEY]["order_type"] == "COD"
+    assert by_source[config.THIRAL_PLATFORM_KEY]["items"] == "3"
+
+
 @patch('app.fetch_amazon_new_orders')
 @patch('app.check_new_orders')
 def test_pending_orders_api(mock_check_new_orders, mock_fetch_amazon_new_orders):
@@ -174,13 +202,15 @@ def test_pending_orders_api(mock_check_new_orders, mock_fetch_amazon_new_orders)
             "items_unshipped": 2
         }
     ]
-    mock_check_new_orders.return_value = [
-        {
-            "channel_order_id": "LIRIYA_123",
-            "status": "NEW",
-            "created_at": "2026-05-17T11:00:00Z"
-        }
-    ]
+    mock_check_new_orders.side_effect = _per_channel({
+        config.WOO_CHANNEL_NAME: [
+            {
+                "channel_order_id": "LIRIYA_123",
+                "status": "NEW",
+                "created_at": "2026-05-17T11:00:00Z"
+            }
+        ],
+    })
 
     response = client.get("/api/pending-orders")
     assert response.status_code == 200
@@ -205,10 +235,12 @@ def test_pending_orders_api(mock_check_new_orders, mock_fetch_amazon_new_orders)
 def test_pending_orders_api_reports_errors(mock_check_new_orders, mock_fetch_amazon_new_orders):
     """An upstream failure surfaces in the errors field instead of a 500."""
     mock_fetch_amazon_new_orders.side_effect = RuntimeError("SP-API down")
-    mock_check_new_orders.return_value = [
-        {"channel_order_id": "LIRIYA_9", "status": "NEW",
-         "created_at": "2026-05-17T11:00:00Z"},
-    ]
+    mock_check_new_orders.side_effect = _per_channel({
+        config.WOO_CHANNEL_NAME: [
+            {"channel_order_id": "LIRIYA_9", "status": "NEW",
+             "created_at": "2026-05-17T11:00:00Z"},
+        ],
+    })
 
     response = client.get("/api/pending-orders")
     assert response.status_code == 200

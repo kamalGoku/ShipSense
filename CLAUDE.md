@@ -37,6 +37,10 @@ python sync_awb.py --liriya
 # Fetch AWBs, confirm on Amazon, print labels (skip courier assignment)
 python sync_awb.py
 
+# Thiral (second WooCommerce store, Shiprocket channel "THIRAL (THIRAL)"): same flow as --liriya
+python sync_awb.py --thiral
+python sync_awb.py --thiral --orders 9274,9275
+
 # Selective sync: process specific orders (comma-separated IDs)
 python sync_awb.py --amazon --orders 407-1234567-1234567,402-9876543-2109876
 python sync_awb.py --liriya --orders 9274,9275
@@ -93,6 +97,8 @@ python print_tool.py list
 - **Centralized Logging**: `logger.py` provides operational logs to console and rotating `logs/agent.log` (10MB max, 5 backups). Prevents duplicate handlers during Uvicorn hot-reloads. Standard `print()` is only retained for structured CLI tables.
 - **Bulk-first, per-order fallback** (`spapi_bulk.py`): the dashboard sync sweeps `finances/v0/financialEvents` once for the delta's date span; only orders the sweep does not cover fall back to the per-order call and its 2s throttle sleep. An order *absent* from a sweep is never treated as zero-fee — Amazon does not post events for roughly the first 48 hours. Fee estimates work the same way: real `ProductFees` estimates when available, else the flat `ESTIMATED_AMAZON_FEE_RATE`, with `fee_estimate_source` (`"spapi"` / `"flat_rate"`) recording which was used. Both paths are behind config flags and degrade to the old behavior when the optional dependency or credentials are missing, so `sync_awb.py` is unaffected.
 
+- **Thiral channel**: a second WooCommerce store with its own REST credentials (`THIRAL_WOOCOMMERCE_*`) and Shiprocket channel. Woo order numbers are only unique per store, so Thiral ids are namespaced `THIRAL_<id>` in `orders_data.db`, label filenames and `sync_state.json` (`config.label_order_id()`); Liriya ids stay un-prefixed for backward compatibility. `--orders` and the UI still take the bare store order number. Dashboard sync for Thiral is skipped until all three credentials are set; its watermark is `woocommerce_thiral`.
+
 ### Dashboard API
 
 All under `/api/*`, optionally guarded by `DASHBOARD_TOKEN`:
@@ -132,6 +138,8 @@ Shiprocket orders are matched to Amazon using a regex for Amazon order IDs (`\d{
 | `RTO_RISK_WEIGHT_COD` | Assumed RTO probability applied to `rto_charges` when comparing couriers for COD orders (default `0.15`; `0` = compare on forward freight only) |
 | `WOOCOMMERCE_STORE_URL` | WooCommerce base URL (e.g. `https://liriya.com`) |
 | `WOOCOMMERCE_CONSUMER_KEY` / `WOOCOMMERCE_CONSUMER_SECRET` | WooCommerce REST API keys |
+| `THIRAL_WOOCOMMERCE_STORE_URL` / `_CONSUMER_KEY` / `_CONSUMER_SECRET` | Thiral store REST credentials (dashboard sync only) |
+| `THIRAL_CHANNEL_NAME` / `THIRAL_PLATFORM_KEY` | Shiprocket channel (default `THIRAL (THIRAL)`) / orders-DB platform key (default `THIRAL`) |
 | `STATE_FILE_PATH` | Path to JSON state file (default: `./sync_state.json`) |
 | `DRY_RUN` | Set to `"true"` to preview without making changes |
 

@@ -26,6 +26,37 @@ WOO_PLATFORM_KEY = os.getenv("WOO_PLATFORM_KEY", "LIRIYA")
 # Prefix used for synthetic WooCommerce entries in sync_state.json
 WOO_STATE_PREFIX = "LIRIYA_"
 
+# Thiral: a second, independent WooCommerce store shipped through its own
+# Shiprocket channel. Woo order numbers are only unique per store, so Thiral
+# order ids are namespaced with THIRAL_STATE_PREFIX wherever they share a
+# keyspace with Liriya's (orders_data.db primary key, label filenames,
+# sync_state.json). Liriya's ids stay un-prefixed for backward compatibility.
+THIRAL_CHANNEL_NAME = os.getenv("THIRAL_CHANNEL_NAME", "THIRAL (THIRAL)")
+THIRAL_PLATFORM_KEY = os.getenv("THIRAL_PLATFORM_KEY", "THIRAL")
+THIRAL_STATE_PREFIX = "THIRAL_"
+# Own REST credentials, read lazily by sync_dashboard.fetch_woocommerce_orders.
+# Dashboard sync for Thiral is skipped until THIRAL_WOOCOMMERCE_STORE_URL is set.
+THIRAL_ENV_PREFIX = "THIRAL_"
+
+
+def thiral_configured() -> bool:
+    """True when Thiral's WooCommerce REST credentials are present."""
+    return all(
+        os.getenv(f"{THIRAL_ENV_PREFIX}{k}")
+        for k in ("WOOCOMMERCE_STORE_URL", "WOOCOMMERCE_CONSUMER_KEY",
+                  "WOOCOMMERCE_CONSUMER_SECRET")
+    )
+
+
+def label_order_id(channel_name: str, channel_order_id) -> str:
+    """Name used for a channel order's label files and sync_state entry.
+
+    Thiral ids get the THIRAL_ prefix; every other channel keeps its raw id."""
+    cid = str(channel_order_id)
+    if channel_name == THIRAL_CHANNEL_NAME and not cid.startswith(THIRAL_STATE_PREFIX):
+        return f"{THIRAL_STATE_PREFIX}{cid}"
+    return cid
+
 # ──────────────────────────────────────────────────
 # Amazon SP-API
 # ──────────────────────────────────────────────────

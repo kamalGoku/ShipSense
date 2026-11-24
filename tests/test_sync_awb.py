@@ -63,6 +63,43 @@ def test_main_liriya_flag(mock_state):
     mocks["confirm"].assert_not_called()
 
 
+def test_main_thiral_flag(mock_state):
+    """--thiral: Phase 0 uses the Thiral channel, Phases 1 and 2 are skipped."""
+    mocks = _run_main(["sync_awb.py", "--thiral", "--dry-run"], mock_state)
+
+    mocks["assign"].assert_called_once()
+    _, kwargs = mocks["assign"].call_args
+    assert kwargs.get("channel_name") == "THIRAL (THIRAL)"
+    mocks["fetch"].assert_not_called()
+    mocks["confirm"].assert_not_called()
+
+
+def test_main_channel_name_maps_to_thiral(mock_state):
+    mocks = _run_main(["sync_awb.py", "--channel", "THIRAL (THIRAL)", "--dry-run"], mock_state)
+    mocks["confirm"].assert_not_called()
+    mocks["fetch"].assert_not_called()
+
+
+def test_liriya_and_thiral_are_mutually_exclusive(mock_state):
+    with pytest.raises(SystemExit) as exc:
+        _run_main(["sync_awb.py", "--liriya", "--thiral"], mock_state)
+    assert exc.value.code == 2
+
+
+def test_label_matches_orders_ignores_thiral_prefix():
+    assert sync_awb._label_matches_orders("THIRAL_9274", ["9274"])
+    assert sync_awb._label_matches_orders("THIRAL_9274", ["THIRAL_9274"])
+    assert sync_awb._label_matches_orders("9274", ["9274"])
+    assert not sync_awb._label_matches_orders("THIRAL_9275", ["9274"])
+
+
+def test_label_order_id_namespaces_only_thiral():
+    import config
+    assert config.label_order_id(config.THIRAL_CHANNEL_NAME, 9274) == "THIRAL_9274"
+    assert config.label_order_id(config.THIRAL_CHANNEL_NAME, "THIRAL_9274") == "THIRAL_9274"
+    assert config.label_order_id(config.WOO_CHANNEL_NAME, 9274) == "9274"
+
+
 def test_main_amazon_flag(mock_state):
     mock_state["orders"] = [
         {"shiprocket_order_id": "1", "amazon_order_id": "A1", "courier_name": "Delhivery",
@@ -87,7 +124,7 @@ def _args(**overrides):
     base = dict(
         dry_run=False, status=False, skip_scrape=False, amazon=True,
         check_new=False, print_order=None, channel="LIRIYA (AMAZON)",
-        liriya=False, orders=None, orders_list=None,
+        liriya=False, thiral=False, orders=None, orders_list=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)

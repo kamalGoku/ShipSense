@@ -117,16 +117,24 @@ def fetch_api_freight_costs(sync_state, db_freight):
         real_sr_id = None
 
         try:
-            if sr_id.startswith(config.WOO_STATE_PREFIX) and amz_id:
-                # Search by channel order id
+            if sr_id.startswith((config.WOO_STATE_PREFIX, config.THIRAL_STATE_PREFIX)) and amz_id:
+                # Search by channel order id (Thiral ids carry a THIRAL_ prefix
+                # that Shiprocket does not know about)
                 resp = requests.get(
                     f"{config.SHIPROCKET_API_BASE}/orders",
-                    params={"search": amz_id},
+                    params={"search": amz_id.removeprefix(config.THIRAL_STATE_PREFIX)},
                     headers=headers,
                     timeout=15
                 )
                 if resp.status_code == 200:
                     results = resp.json().get("data", [])
+                    # Search spans every channel and Woo order numbers repeat
+                    # across stores, so only accept this store's own order.
+                    want_channel = (config.THIRAL_CHANNEL_NAME
+                                    if sr_id.startswith(config.THIRAL_STATE_PREFIX)
+                                    else config.WOO_CHANNEL_NAME)
+                    results = [r for r in results if r.get("channel_name") == want_channel] or \
+                              [r for r in results if not r.get("channel_name")]
                     if results:
                         data = results[0]
                         real_sr_id = str(data.get("id"))
@@ -185,17 +193,22 @@ def fetch_api_freight_costs(sync_state, db_freight):
     logger.info(f"✅ Fetched freight for {fetched}/{len(orders_needing_freight)} orders from Shiprocket API.")
     return api_freight
 
-def fetch_woocommerce_orders(days_back: int = config.INITIAL_SYNC_DAYS, modified_after: str = None) -> list:
-    """Fetch orders from WooCommerce REST API.
+def fetch_woocommerce_orders(days_back: int = config.INITIAL_SYNC_DAYS, modified_after: str = None,
+                             env_prefix: str = "") -> list:
+    """Fetch orders from a WooCommerce REST API.
+
+    env_prefix selects the store: "" reads WOOCOMMERCE_* (Liriya) and
+    "THIRAL_" reads THIRAL_WOOCOMMERCE_*.
 
     Raises on any failure (missing credentials or HTTP/network error) so
     callers can distinguish "fetch failed" from "no new orders".
     """
-    url = f"{os.getenv('WOOCOMMERCE_STORE_URL')}/wp-json/wc/v3/orders"
-    ck = os.getenv('WOOCOMMERCE_CONSUMER_KEY')
-    cs = os.getenv('WOOCOMMERCE_CONSUMER_SECRET')
-    if not os.getenv('WOOCOMMERCE_STORE_URL') or not ck or not cs:
-        raise ValueError("WooCommerce credentials missing in .env")
+    store_url = os.getenv(f'{env_prefix}WOOCOMMERCE_STORE_URL')
+    url = f"{store_url}/wp-json/wc/v3/orders"
+    ck = os.getenv(f'{env_prefix}WOOCOMMERCE_CONSUMER_KEY')
+    cs = os.getenv(f'{env_prefix}WOOCOMMERCE_CONSUMER_SECRET')
+    if not store_url or not ck or not cs:
+        raise ValueError(f"WooCommerce credentials ({env_prefix}WOOCOMMERCE_*) missing in .env")
 
     params = {
         "per_page": 100
@@ -484,24 +497,32 @@ def _sync_amazon_to_db(order_db) -> None:
     else:
         order_db.set_last_synced_timestamp(new_timestamp, "amazon")
 
-def _sync_woocommerce_to_db(order_db) -> None:
+def _sync_woocommerce_to_db(order_db, platform_key: str = None, watermark: str = "woocommerce",
+                            id_prefix: str = "", env_prefix: str = "") -> None:
     """Phase 1b: fetch the WooCommerce order delta and upsert it into the cache DB.
 
     Same watermark rules as _sync_amazon_to_db. Raises if the fetch fails.
+
+    The defaults sync Liriya. For another store pass its platform_key,
+    watermark name, id_prefix (stored order ids become "<prefix><woo id>" so
+    they cannot collide with another store's order numbers) and env_prefix.
     """
-    last_synced = order_db.get_last_synced_timestamp("woocommerce")
+    platform_key = platform_key or config.WOO_PLATFORM_KEY
+    last_synced = order_db.get_last_synced_timestamp(watermark)
     new_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # Only pass env_prefix when set, so the Liriya call shape is unchanged.
+    extra = {"env_prefix": env_prefix} if env_prefix else {}
     if last_synced:
-        woo_orders_delta = fetch_woocommerce_orders(modified_after=last_synced)
+        woo_orders_delta = fetch_woocommerce_orders(modified_after=last_synced, **extra)
     else:
-        woo_orders_delta = fetch_woocommerce_orders(days_back=config.INITIAL_SYNC_DAYS)
+        woo_orders_delta = fetch_woocommerce_orders(days_back=config.INITIAL_SYNC_DAYS, **extra)
 
     logger.info(f"📦 Found {len(woo_orders_delta)} WooCommerce orders to update.")
 
     failed_order_ids = []
     for woo_order in woo_orders_delta:
-        woo_id = str(woo_order.get("id"))
+        woo_id = f"{id_prefix}{woo_order.get('id')}"
         try:
             status = woo_order.get("status")
             created_at = woo_order.get("date_created")  # ISO string
@@ -529,7 +550,7 @@ def _sync_woocommerce_to_db(order_db) -> None:
 
             order_db.upsert_order(
                 order_id=woo_id,
-                platform=config.WOO_PLATFORM_KEY,
+                platform=platform_key,
                 status=std_status,
                 created_at=created_at,
                 updated_at=updated_at,
@@ -546,7 +567,7 @@ def _sync_woocommerce_to_db(order_db) -> None:
             "WooCommerce watermark NOT advanced; the delta will be refetched next run."
         )
     else:
-        order_db.set_last_synced_timestamp(new_timestamp, "woocommerce")
+        order_db.set_last_synced_timestamp(new_timestamp, watermark)
 
 def _normalize_amazon_order(order, product_costs, freight_costs, awb_index,
                             fee_estimates=None) -> dict:
@@ -651,8 +672,13 @@ def _normalize_amazon_order(order, product_costs, freight_costs, awb_index,
     })
     return canonical
 
-def _normalize_woo_order(order, product_costs, freight_costs, awb_index) -> dict:
-    """Convert a cached WooCommerce order row into the canonical order dict."""
+def _normalize_woo_order(order, product_costs, freight_costs, awb_index,
+                         platform_key: str = None, state_prefix: str = None) -> dict:
+    """Convert a cached WooCommerce order row into the canonical order dict.
+
+    Defaults normalize Liriya; pass platform_key/state_prefix for another store."""
+    platform_key = platform_key or config.WOO_PLATFORM_KEY
+    state_prefix = state_prefix or config.WOO_STATE_PREFIX
     woo_id = order['order_id']
     status = order['status']
     created_at = order['created_at']
@@ -674,7 +700,7 @@ def _normalize_woo_order(order, product_costs, freight_costs, awb_index) -> dict
 
     ship_cost = _lookup_ship_cost(
         freight_costs, awb_index,
-        [woo_id, f"{config.WOO_STATE_PREFIX}{woo_id}"]
+        [woo_id, f"{state_prefix}{woo_id}"]
     )
 
     if is_cancelled:
@@ -702,7 +728,7 @@ def _normalize_woo_order(order, product_costs, freight_costs, awb_index) -> dict
 
     return {
         "id": woo_id,
-        "platform_key": config.WOO_PLATFORM_KEY,
+        "platform_key": platform_key,
         "status": status,
         "date": created_at,
         # Buckets by the stored timestamp's date.
@@ -751,6 +777,22 @@ def sync_data():
     except Exception as e:
         logger.error(f"❌ WooCommerce fetch failed ({e}). Watermark NOT advanced; rendering from cached data.")
 
+    # Thiral is optional: skipped silently until its credentials exist.
+    thiral_enabled = config.thiral_configured()
+    if thiral_enabled:
+        try:
+            _sync_woocommerce_to_db(
+                order_db,
+                platform_key=config.THIRAL_PLATFORM_KEY,
+                watermark="woocommerce_thiral",
+                id_prefix=config.THIRAL_STATE_PREFIX,
+                env_prefix=config.THIRAL_ENV_PREFIX,
+            )
+        except Exception as e:
+            logger.error(f"❌ Thiral WooCommerce fetch failed ({e}). Watermark NOT advanced; rendering from cached data.")
+    else:
+        logger.info("ℹ️  Thiral WooCommerce credentials not set; skipping Thiral sync.")
+
     # ── Phase 2: aggregate. Read the cache once, AFTER both platforms have
     # been upserted, so first-run orders from either platform appear in this
     # run's output. ──
@@ -767,6 +809,11 @@ def sync_data():
     ] + [
         _normalize_woo_order(o, product_costs, freight_costs, awb_index)
         for o in all_cached_orders if o['platform'] == config.WOO_PLATFORM_KEY
+    ] + [
+        _normalize_woo_order(o, product_costs, freight_costs, awb_index,
+                             platform_key=config.THIRAL_PLATFORM_KEY,
+                             state_prefix=config.THIRAL_STATE_PREFIX)
+        for o in all_cached_orders if o['platform'] == config.THIRAL_PLATFORM_KEY
     ]
 
     platform_breakdown = {
@@ -774,6 +821,12 @@ def sync_data():
               "shipping_cost": 0.0, "profit": 0.0, "cancellation_fees": 0.0}
         for key in (config.AMAZON_PLATFORM_KEY, config.WOO_PLATFORM_KEY)
     }
+    # Thiral gets a row only once it is configured or has cached orders, so an
+    # unused channel does not show an empty line on the dashboard.
+    if thiral_enabled or any(o['platform'] == config.THIRAL_PLATFORM_KEY for o in all_cached_orders):
+        platform_breakdown[config.THIRAL_PLATFORM_KEY] = {
+            "orders": 0, "shipped": 0, "cancelled": 0, "revenue": 0.0, "fees": 0.0,
+            "shipping_cost": 0.0, "profit": 0.0, "cancellation_fees": 0.0}
     monthly_data = {}
     products_data = {}
     orders_data = []
