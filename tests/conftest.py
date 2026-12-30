@@ -34,8 +34,19 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import pytest  # noqa: E402
+import requests  # noqa: E402
 
 import config  # noqa: E402  (imported after env redirection above)
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Fail any un-mocked HTTP call. config.py loads the real .env, so without
+    this a missing mock would reach Shiprocket / Amazon with live credentials."""
+    def blocked(self, method, url, *args, **kwargs):
+        raise AssertionError(f"Un-mocked network call in a test: {method} {url}")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", blocked)
 
 
 @pytest.fixture(autouse=True)

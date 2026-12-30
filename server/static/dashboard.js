@@ -676,7 +676,7 @@ function renderOrders(orders) {
             <td><span class="badge ${platformBadgeClass(o.platform)}">${escapeHtml(o.platform)}</span></td>
             <td><span class="badge ${statusBadgeClass(o.status)}">${escapeHtml(o.status)}</span></td>
             <td class="number">${formatCurrency(o.sale_price)}</td>
-            <td class="number ${profitClassOf(o.profit)}">${formatCurrency(o.profit)}${feeAsterisk(o.fees_estimated)}</td>
+            <td class="number ${profitClassOf(o.profit)}">${formatCurrency(o.profit)}${feeAsterisk(o.fees_estimated || o.shipping_estimated)}</td>
         </tr>
     `).join('');
 
@@ -788,7 +788,7 @@ function lookupOrder() {
             </div>
             <div class="result-item">
                 <span class="result-label">Shipping / Freight Cost</span>
-                <span class="result-val number negative">${formatCurrency(order.shipping_cost)}</span>
+                <span class="result-val number negative">${formatCurrency(order.shipping_cost)}${order.shipping_estimated ? asteriskNote('Assumed average courier cost (not shipped through Shiprocket)') : ''}</span>
             </div>
             ${order.refunds && order.refunds > 0 ? `
             <div class="result-item">

@@ -2,7 +2,7 @@ import time
 import requests
 import re
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict
 
 import config
@@ -312,7 +312,7 @@ def auto_assign_couriers(email: str, password: str,
             if dry_run:
                 _generate_and_download_label(token, shipment_id, label_id, dry_run=True)
                 if channel_name == config.AMAZON_CHANNEL_NAME:
-                    _generate_and_download_invoice(token, shipment_id, label_id, dry_run=True, sr_order_id=order_id)
+                    _generate_and_download_invoice(token, order_id, label_id, dry_run=True)
                 _schedule_pickup(token, shipment_id, label_id, dry_run=True)
                 awb_assigned = True  # Mock success
                 break
@@ -347,7 +347,7 @@ def auto_assign_couriers(email: str, password: str,
                     logger.info(f"✅ Successfully assigned {chosen_name}. AWB: {awb}")
                     _generate_and_download_label(token, shipment_id, label_id)
                     if channel_name == config.AMAZON_CHANNEL_NAME:
-                        _generate_and_download_invoice(token, shipment_id, label_id, dry_run=False, sr_order_id=order_id)
+                        _generate_and_download_invoice(token, order_id, label_id)
                     _schedule_pickup(token, shipment_id, label_id, dry_run)
                     awb_assigned = True
                     break
@@ -651,42 +651,39 @@ def _generate_and_download_label(token: str, shipment_id: int, amazon_order_id: 
 
 
 
-def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id: str, dry_run: bool = False, sr_order_id: int | None = None) -> str | None:
+def _generate_and_download_invoice(token: str, sr_order_id: int, amazon_order_id: str, dry_run: bool = False) -> str | None:
     """
     Calls Shiprocket API to generate an invoice and downloads it locally.
     Returns the downloaded file path on success, None on failure.
     In dry-run mode, returns the path that would have been written.
+
+    The endpoint takes Shiprocket ORDER ids, unlike the label and pickup
+    endpoints, which take shipment ids.
     """
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
     logger.debug(f"📄 Generating invoice for Order {amazon_order_id}..." + (" (dry-run)" if dry_run else ""))
 
-    if dry_run:
-        date_str = datetime.now().strftime("%d-%m-%Y")
-        would_path = os.path.join(LABEL_DIR, date_str, f"{amazon_order_id}_invoice.pdf")
-        logger.debug(f"📥 Would download invoice into {would_path} (dry-run)")
-        return would_path
+    # Kept in a subfolder because the print phase prints every PDF that sits
+    # directly in a date folder, and invoices must not come out as labels.
+    date_str = datetime.now().strftime("%d-%m-%Y")
+    target_folder = os.path.join(LABEL_DIR, date_str, "invoices")
+    file_path = os.path.join(target_folder, f"{amazon_order_id}_invoice.pdf")
 
-    # 1. Generate Invoice — retry up to 5 times with back-off.
-    # Shiprocket's invoice record may not exist immediately after AWB assignment.
-    # On attempt 3+ we also try passing the Shiprocket order_id instead of the
-    # shipment_id, because the endpoint accepts either but sometimes only resolves
-    # with the order_id shortly after AWB assignment.
-    MAX_ATTEMPTS = 5
-    RETRY_DELAY  = 5  # seconds
-    resp = None
+    if dry_run:
+        logger.debug(f"📥 Would download invoice into {file_path} (dry-run)")
+        return file_path
+
+    # 1. Generate Invoice. This runs right after AWB assignment, so allow for
+    # Shiprocket not having the order ready yet (reported as 400 or 404).
+    MAX_ATTEMPTS = 3
+    RETRY_DELAY = 5  # seconds
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        # From attempt 3 onwards, prefer sr_order_id if we have one.
-        id_to_use = shipment_id
-        if attempt >= 3 and sr_order_id is not None:
-            id_to_use = sr_order_id
-            logger.debug(f"🔄 Switching invoice ID to sr_order_id={sr_order_id} for attempt {attempt}")
-        payload = {"ids": [id_to_use]}
         try:
             resp = requests.post(
-                f"{API_BASE}/external/orders/print/invoice",
+                f"{API_BASE}/orders/print/invoice",
                 headers=headers,
-                json=payload,
+                json={"ids": [int(sr_order_id)]},
                 timeout=60
             )
         except requests.exceptions.RequestException as e:
@@ -696,8 +693,11 @@ def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id
         if resp.status_code == 200:
             break
 
-        if resp.status_code == 404 and attempt < MAX_ATTEMPTS:
-            logger.warning(f"⏳ Invoice not ready yet for {amazon_order_id} (attempt {attempt}/{MAX_ATTEMPTS}), retrying in {RETRY_DELAY}s...")
+        if resp.status_code in (400, 404) and attempt < MAX_ATTEMPTS:
+            logger.warning(
+                f"⏳ Invoice not ready yet for {amazon_order_id} ({_safe_error_snippet(resp)}, "
+                f"attempt {attempt}/{MAX_ATTEMPTS}), retrying in {RETRY_DELAY}s..."
+            )
             time.sleep(RETRY_DELAY)
         else:
             logger.error(f"❌ Invoice generation failed ({_safe_error_snippet(resp)})")
@@ -714,14 +714,7 @@ def _generate_and_download_invoice(token: str, shipment_id: int, amazon_order_id
     try:
         file_resp = requests.get(invoice_url, timeout=30)
         if file_resp.status_code == 200:
-            # Create date-based subdirectory: labels/DD-MM-YYYY
-            date_str = datetime.now().strftime("%d-%m-%Y")
-            target_folder = os.path.join(LABEL_DIR, date_str)
-
-            if not os.path.exists(target_folder):
-                os.makedirs(target_folder)
-
-            file_path = os.path.join(target_folder, f"{amazon_order_id}_invoice.pdf")
+            os.makedirs(target_folder, exist_ok=True)
             with open(file_path, "wb") as f:
                 f.write(file_resp.content)
             logger.info(f"✅ Invoice saved to: {file_path}")
@@ -889,6 +882,56 @@ def _fetch_orders(token: str) -> List[Dict]:
     return orders
 
 
+def fetch_channel_shipments(email: str, password: str, channel_name: str,
+                            days_back: int) -> list[dict]:
+    """
+    How Shiprocket handled one channel's orders created in the last `days_back` days.
+
+    Returns one dict per Shiprocket order: {"order_number", "shiprocket_order_id",
+    "awb_number", "freight", "charged_weight", "zone", "cancelled"}. Raises on
+    authentication or page-fetch failure, so partial data is never returned.
+
+    A cancelled order can still carry the freight quoted before it was
+    cancelled, so check "cancelled" before trusting "freight".
+    """
+    token = _get_api_token(email, password)
+    if not token:
+        raise RuntimeError("Shiprocket authentication failed")
+
+    today = datetime.now().date()
+    params = {
+        # Without explicit dates Shiprocket only returns the last 30 days.
+        "from": (today - timedelta(days=days_back)).isoformat(),
+        "to": today.isoformat(),
+        "per_page": 200,  # API maximum
+    }
+
+    shipments = []
+    page = 1
+    while True:
+        body = _shiprocket_get("orders", token, params={**params, "page": page}, timeout=60).json()
+        for o in body.get("data") or []:
+            if o.get("channel_name") != channel_name:
+                continue
+            shipment = next((s for s in o.get("shipments") or [] if isinstance(s, dict)), {})
+            awb_data = o.get("awb_data") or {}
+            charges = awb_data.get("charges") or {}
+            shipments.append({
+                "order_number": str(o.get("channel_order_id") or ""),
+                "shiprocket_order_id": str(o.get("id") or ""),
+                "awb_number": shipment.get("awb") or o.get("awb_code") or None,
+                "freight": (_courier_float(charges, "freight_charges")
+                            or _courier_float(charges, "billing_amount")),
+                "charged_weight": awb_data.get("charged_weight"),
+                "zone": charges.get("zone"),
+                "cancelled": str(o.get("status", "")).upper().startswith("CANCEL"),
+            })
+        pagination = (body.get("meta") or {}).get("pagination") or {}
+        if page >= int(pagination.get("total_pages") or 1):
+            return shipments
+        page += 1
+
+
 def check_new_orders(email, password, channel_name: str = config.AMAZON_CHANNEL_NAME):
     """
     Query Shiprocket for any 'NEW' orders from the given channel.
@@ -913,6 +956,40 @@ def check_new_orders(email, password, channel_name: str = config.AMAZON_CHANNEL_
     ]
 
 
+def _resolve_shiprocket_order_id(token: str, state_order_id: str) -> str | None:
+    """Real Shiprocket order id for an order's sync_state.json id.
+
+    Amazon orders are stored under their real Shiprocket id. WooCommerce ones
+    are stored as "LIRIYA_<n>" / "THIRAL_<n>", which Shiprocket rejects, so the
+    real id is looked up by store order number.
+
+    Search spans every channel, and Woo order numbers repeat across stores, so
+    only an exact number on this store's own channel is accepted. Anything
+    looser could print another customer's label. Returns None if not found.
+    """
+    state_order_id = str(state_order_id)
+    for prefix, channel_name in (
+        (config.WOO_STATE_PREFIX, config.WOO_CHANNEL_NAME),
+        (config.THIRAL_STATE_PREFIX, config.THIRAL_CHANNEL_NAME),
+    ):
+        if state_order_id.startswith(prefix):
+            order_number = state_order_id.removeprefix(prefix)
+            break
+    else:
+        return state_order_id
+
+    # Amazon labels printed during a --liriya run were also stored as LIRIYA_<id>.
+    if re.fullmatch(r"\d{3}-\d{7}-\d{7}", order_number):
+        channel_name = config.AMAZON_CHANNEL_NAME
+
+    resp = _shiprocket_get("orders", token, params={"search": order_number})
+    for o in resp.json().get("data") or []:
+        if (str(o.get("channel_order_id")) == order_number
+                and o.get("channel_name") == channel_name):
+            return str(o.get("id"))
+    return None
+
+
 def download_label_for_specific_order(email: str, password: str, shiprocket_order_id: str, amazon_order_id: str, dry_run: bool = False):
     """
     Force downloads label for a specific Shiprocket order ID using the show endpoint.
@@ -926,7 +1003,11 @@ def download_label_for_specific_order(email: str, password: str, shiprocket_orde
     logger.info(f"🔍 Fetching shipment details for Shiprocket Order {shiprocket_order_id}...")
 
     try:
-        resp = _shiprocket_get(f"orders/show/{shiprocket_order_id}", token)
+        sr_order_id = _resolve_shiprocket_order_id(token, shiprocket_order_id)
+        if not sr_order_id:
+            logger.error(f"❌ Order {shiprocket_order_id} was not found on Shiprocket.")
+            return False
+        resp = _shiprocket_get(f"orders/show/{sr_order_id}", token)
     except RuntimeError as e:
         logger.error(f"❌ Failed to fetch order {shiprocket_order_id}: {e}")
         return False
@@ -944,15 +1025,10 @@ def download_label_for_specific_order(email: str, password: str, shiprocket_orde
         return False
 
     label_path = _generate_and_download_label(token, sid, amazon_order_id, dry_run)
-    
-    # Download the invoice too, but only for Amazon orders as requested
-    # WooCommerce orders might use a string like "LIRIYA_9441" which would crash int()
-    try:
-        int(shiprocket_order_id)  # validate it's numeric; raises ValueError for WooCommerce IDs
-        # If it's a valid integer, and not a Liriya/WooCommerce order
-        if "LIRIYA" not in str(amazon_order_id):
-            _generate_and_download_invoice(token, sid, amazon_order_id, dry_run, sr_order_id=int(shiprocket_order_id))
-    except ValueError:
-        pass
-    
+
+    # Invoices are only wanted for Amazon orders, which are the ones stored
+    # under a plain numeric Shiprocket id.
+    if str(shiprocket_order_id).isdigit():
+        _generate_and_download_invoice(token, sr_order_id, amazon_order_id, dry_run)
+
     return label_path is not None

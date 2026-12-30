@@ -48,6 +48,24 @@ def test_load_product_costs(tmp_path):
     assert costs == {"SKU1": 120.50}
 
 
+@pytest.mark.parametrize("header", [
+    "SKU,Product Name,Cost",          # the real spreadsheet export
+    "\ufeffSKU,Product Name,Cost",    # same, saved with a BOM
+    " Sku , Product Name , Cost Price ",
+])
+def test_load_product_costs_accepts_spreadsheet_headers(header):
+    with open(sync_dashboard.COSTS_FILE, "w", encoding="utf-8") as f:
+        f.write(f"{header}\nSKU1,Product 1,120.50\nSKU2,Product 2\n")
+    assert load_product_costs() == {"SKU1": 120.50}
+
+
+def test_load_product_costs_warns_when_nothing_is_usable(caplog):
+    with open(sync_dashboard.COSTS_FILE, "w", encoding="utf-8") as f:
+        f.write("Item,Price\nSKU1,120.50\n")
+    assert load_product_costs() == {}
+    assert "no usable costs" in caplog.text
+
+
 def test_load_product_costs_missing_file():
     assert load_product_costs() == {}
 
@@ -274,6 +292,7 @@ def test_sync_data_thiral_order_does_not_collide_with_liriya_order_number():
          patch("sync_dashboard.fetch_amazon_all_orders", return_value=[]), \
          patch("sync_dashboard.fetch_woocommerce_orders", side_effect=fake_fetch), \
          patch("sync_dashboard.fetch_api_freight_costs", return_value={}), \
+         patch("sync_dashboard.fetch_channel_shipments", return_value=[]), \
          patch("sync_dashboard.time.sleep"):
         sync_data()
     out = _read_output()
@@ -286,6 +305,87 @@ def test_sync_data_thiral_order_does_not_collide_with_liriya_order_number():
     assert out["summary"]["total_revenue"] == 1500.0
     assert out["platform_breakdown"][config.THIRAL_PLATFORM_KEY]["orders"] == 1
     assert OrderDB().get_last_synced_timestamp("woocommerce_thiral") is not None
+
+
+# ── Thiral freight: Shiprocket's charge, else the assumed average ────────
+
+def _sr_shipment(number, freight=None, awb=None, cancelled=False):
+    return {"order_number": str(number), "shiprocket_order_id": f"9{number}",
+            "awb_number": awb, "freight": freight, "charged_weight": None,
+            "zone": None, "cancelled": cancelled}
+
+
+def _run_thiral_sync(thiral_orders, shipments):
+    """Sync one Liriya order (#1) plus the given Thiral orders; {order id: row}."""
+    def fake_fetch(days_back=None, modified_after=None, env_prefix=""):
+        return thiral_orders if env_prefix else [_woo_order(1, "600.00")]
+
+    freight = ({"side_effect": shipments} if isinstance(shipments, Exception)
+               else {"return_value": shipments})
+    with patch.dict('os.environ', THIRAL_ENV), \
+         patch("sync_dashboard.fetch_amazon_all_orders", return_value=[]), \
+         patch("sync_dashboard.fetch_woocommerce_orders", side_effect=fake_fetch), \
+         patch("sync_dashboard.fetch_api_freight_costs", return_value={}), \
+         patch("sync_dashboard.fetch_channel_shipments", **freight):
+        sync_data()
+    return {o["amazon_order_id"]: o for o in _read_output()["orders"]}
+
+
+def test_thiral_shiprocket_order_uses_billed_freight_not_the_flat_rate():
+    rows = _run_thiral_sync([_woo_order(10, "421.00")],
+                            [_sr_shipment(10, freight=161.26, awb="AWB10")])
+    assert rows["THIRAL_10"]["shipping_cost"] == 161.26
+    assert rows["THIRAL_10"]["shipping_estimated"] is False
+    # Stored with its AWB, so --track can follow it too.
+    assert FreightDB().get_shipment("THIRAL_10")["awb_number"] == "AWB10"
+
+
+def test_thiral_offline_order_assumes_average_courier_cost():
+    with open(sync_dashboard.COSTS_FILE, "w", encoding="utf-8") as f:
+        f.write("SKU,Product Name,Cost\nSKU1,Product 1,100\n")
+    # #10 never left Shiprocket's NEW state; #11 is not on Shiprocket at all.
+    rows = _run_thiral_sync([_woo_order(10, "500.00"), _woo_order(11, "500.00")],
+                            [_sr_shipment(10)])
+    for order_id in ("THIRAL_10", "THIRAL_11"):
+        assert rows[order_id]["shipping_cost"] == 70.0
+        assert rows[order_id]["shipping_estimated"] is True
+        # 500 - 100 cost - 10 gateway fee - 70 courier
+        assert rows[order_id]["profit"] == 320.0
+    # The assumption is Thiral's alone.
+    assert rows["1"]["shipping_cost"] == 0.0
+    assert rows["1"]["shipping_estimated"] is False
+
+
+def test_thiral_order_cancelled_on_shiprocket_drops_its_stale_freight():
+    """Cancelled on Shiprocket and sent by another courier: the freight recorded
+    while it was assigned was never billed."""
+    FreightDB().insert_freight("THIRAL_10", "910", None, 118.72)
+    rows = _run_thiral_sync([_woo_order(10, "678.00")],
+                            [_sr_shipment(10, freight=118.72, cancelled=True)])
+    assert rows["THIRAL_10"]["shipping_cost"] == 70.0
+    assert FreightDB().get_shipment("THIRAL_10")["freight_amount"] == 0.0
+
+
+def test_thiral_reshipped_order_keeps_the_live_shipment_freight():
+    rows = _run_thiral_sync([_woo_order(10, "678.00")],
+                            [_sr_shipment(10, freight=90.0, awb="NEW"),
+                             _sr_shipment(10, freight=118.72, cancelled=True)])
+    assert rows["THIRAL_10"]["shipping_cost"] == 90.0
+
+
+def test_thiral_cancelled_order_has_no_courier_cost():
+    cancelled = {**_woo_order(10, "299.00"), "status": "cancelled"}
+    rows = _run_thiral_sync([cancelled], [])
+    assert rows["THIRAL_10"]["shipping_cost"] == 0.0
+    assert rows["THIRAL_10"]["shipping_estimated"] is False
+
+
+def test_thiral_freight_lookup_failure_keeps_recorded_freight():
+    FreightDB().insert_freight("THIRAL_10", "910", "AWB10", 131.76)
+    rows = _run_thiral_sync([_woo_order(10, "898.00"), _woo_order(11, "500.00")],
+                            RuntimeError("Shiprocket down"))
+    assert rows["THIRAL_10"]["shipping_cost"] == 131.76
+    assert rows["THIRAL_11"]["shipping_cost"] == 70.0
 
 
 def test_sync_data_skips_thiral_without_credentials(monkeypatch):

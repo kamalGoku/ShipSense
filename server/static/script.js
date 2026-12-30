@@ -217,7 +217,8 @@ function renderTrackResult(result) {
     const refreshBtn = document.getElementById('btn-track-refresh');
     if (refreshBtn) refreshBtn.onclick = () => trackOrder(result.query, true);
     const printBtn = document.getElementById('btn-track-print');
-    if (printBtn) printBtn.onclick = () => runCommand(`print-order ${result.awb_number}`);
+    // By order ID, not AWB: WooCommerce orders are saved without an AWB.
+    if (printBtn) printBtn.onclick = () => runCommand(`print-order ${result.order_id}`);
 }
 
 function renderTrackMessage(message, isError = true) {

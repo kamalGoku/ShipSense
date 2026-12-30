@@ -115,6 +115,11 @@ RTO_RISK_WEIGHT_COD = float(os.getenv("RTO_RISK_WEIGHT_COD", "0.15"))
 ESTIMATED_AMAZON_FEE_RATE = float(os.getenv("ESTIMATED_AMAZON_FEE_RATE", "0.25"))
 # WooCommerce payment gateway fee rate
 PAYMENT_GATEWAY_FEE_RATE = float(os.getenv("PAYMENT_GATEWAY_FEE_RATE", "0.02"))
+# Average courier cost (INR) assumed for Thiral orders not shipped through
+# Shiprocket. Those go by India Post or ST Courier, which report no freight.
+THIRAL_OFFLINE_COURIER_COST = float(os.getenv("THIRAL_OFFLINE_COURIER_COST", "70"))
+# How far back each dashboard sync re-reads Thiral freight from Shiprocket (days)
+THIRAL_FREIGHT_LOOKBACK_DAYS = int(os.getenv("THIRAL_FREIGHT_LOOKBACK_DAYS", "90"))
 # Refund within this amount of sale price is treated as a full refund (INR)
 FULL_REFUND_TOLERANCE = float(os.getenv("FULL_REFUND_TOLERANCE", "1.0"))
 # How far back the first-ever sync looks (days)

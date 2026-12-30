@@ -1,4 +1,5 @@
 import logging
+import os
 
 import pytest
 import requests
@@ -8,10 +9,13 @@ import shiprocket_api
 from shiprocket_api import (
     _fetch_orders,
     auto_assign_couriers,
+    _generate_and_download_invoice,
     _generate_and_download_label,
+    _resolve_shiprocket_order_id,
     fetch_shiprocket_orders,
     scrape_shiprocket_api,
     download_label_for_specific_order,
+    fetch_channel_shipments,
     rank_couriers,
 )
 
@@ -140,10 +144,14 @@ def test_download_label_specific_order_success(mock_token):
     show_resp.json.return_value = {"data": {"shipments": [{"id": 555}]}}
 
     with patch("requests.get", return_value=show_resp), \
+         patch("shiprocket_api._generate_and_download_invoice") as mock_invoice, \
          patch("shiprocket_api._generate_and_download_label", return_value="/tmp/label.pdf") as mock_gen:
         ok = download_label_for_specific_order("e", "p", "100", "402-1", dry_run=False)
         assert ok is True
         mock_gen.assert_called_once()
+        # Label by shipment id, invoice by order id.
+        assert mock_gen.call_args.args[1] == 555
+        assert mock_invoice.call_args.args[1] == "100"
 
 
 def test_download_label_specific_order_false_when_download_fails(mock_token):
@@ -152,6 +160,7 @@ def test_download_label_specific_order_false_when_download_fails(mock_token):
     show_resp.json.return_value = {"data": {"shipments": [{"id": 555}]}}
 
     with patch("requests.get", return_value=show_resp), \
+         patch("shiprocket_api._generate_and_download_invoice"), \
          patch("shiprocket_api._generate_and_download_label", return_value=None):
         ok = download_label_for_specific_order("e", "p", "100", "402-1", dry_run=False)
         assert ok is False
@@ -171,6 +180,150 @@ def test_download_label_specific_order_false_on_auth_failure():
     with patch("shiprocket_api._get_api_token", return_value=None):
         ok = download_label_for_specific_order("e", "p", "100", "402-1", dry_run=False)
         assert ok is False
+
+
+# ── Reprinting WooCommerce orders (synthetic ids in sync_state.json) ────
+
+def _json_resp(data, status=200):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.json.return_value = data
+    return resp
+
+
+def _found(sr_id, number, channel):
+    return {"id": sr_id, "channel_order_id": number, "channel_name": channel}
+
+
+def test_resolve_order_id_returns_real_ids_without_searching():
+    with patch("requests.get") as mock_get:
+        assert _resolve_shiprocket_order_id("t", "1234567890") == "1234567890"
+        mock_get.assert_not_called()
+
+
+@pytest.mark.parametrize("state_id, expected", [
+    ("LIRIYA_9274", "11"),
+    ("THIRAL_9274", "22"),
+])
+def test_resolve_order_id_picks_the_right_store(state_id, expected):
+    """Both stores can have an order 9274; each must resolve to its own."""
+    results = {"data": [
+        _found(33, "92741", "LIRIYA (WOOCOMMERCE)"),
+        _found(22, "9274", "THIRAL (THIRAL)"),
+        _found(11, "9274", "LIRIYA (WOOCOMMERCE)"),
+    ]}
+    with patch("requests.get", return_value=_json_resp(results)) as mock_get:
+        assert _resolve_shiprocket_order_id("t", state_id) == expected
+        assert mock_get.call_args.kwargs["params"] == {"search": "9274"}
+
+
+def test_resolve_order_id_amazon_order_stored_under_liriya_key():
+    results = {"data": [_found(44, "403-1234567-7654321", "LIRIYA (AMAZON)")]}
+    with patch("requests.get", return_value=_json_resp(results)):
+        assert _resolve_shiprocket_order_id("t", "LIRIYA_403-1234567-7654321") == "44"
+
+
+def test_resolve_order_id_none_when_only_another_store_matches():
+    results = {"data": [_found(22, "9274", "THIRAL (THIRAL)")]}
+    with patch("requests.get", return_value=_json_resp(results)):
+        assert _resolve_shiprocket_order_id("t", "LIRIYA_9274") is None
+
+
+def test_download_label_woo_order_uses_real_id_and_skips_invoice(mock_token):
+    responses = [
+        _json_resp({"data": [_found(1844, "9001", "LIRIYA (WOOCOMMERCE)")]}),
+        _json_resp({"data": {"shipments": [{"id": 555}]}}),
+    ]
+    with patch("requests.get", side_effect=responses) as mock_get, \
+         patch("shiprocket_api._generate_and_download_invoice") as mock_invoice, \
+         patch("shiprocket_api._generate_and_download_label", return_value="/tmp/l.pdf") as mock_gen:
+        assert download_label_for_specific_order("e", "p", "LIRIYA_9001", "9001") is True
+
+    assert mock_get.call_args.args[0].endswith("/orders/show/1844")
+    assert mock_gen.call_args.args[1:3] == (555, "9001")
+    mock_invoice.assert_not_called()
+
+
+def test_download_label_woo_order_not_on_shiprocket(mock_token):
+    with patch("requests.get", return_value=_json_resp({"data": []})), \
+         patch("shiprocket_api._generate_and_download_label") as mock_gen:
+        assert download_label_for_specific_order("e", "p", "LIRIYA_1", "1") is False
+        mock_gen.assert_not_called()
+
+
+# ── Channel shipments (freight lookup) ──────────────────────────────────
+
+def test_fetch_channel_shipments_filters_channel_and_pages(mock_token):
+    def order(number, channel="THIRAL (THIRAL)", status="DELIVERED", awb="A1", charges=None):
+        return {"id": 900 + number, "channel_order_id": str(number), "channel_name": channel,
+                "status": status, "shipments": [{"awb": awb}],
+                "awb_data": {"charges": charges if charges is not None else {"freight_charges": "161.26"}}}
+
+    pages = [
+        _json_resp({"data": [order(1), order(2, channel="LIRIYA (WOOCOMMERCE)")],
+                    "meta": {"pagination": {"total_pages": 2}}}),
+        _json_resp({"data": [order(3, status="CANCELED", awb=""),
+                             order(4, status="NEW", awb="", charges={"freight_charges": ""}),
+                             order(5, charges={"freight_charges": "", "billing_amount": "131.76"})],
+                    "meta": {"pagination": {"total_pages": 2}}}),
+    ]
+    with patch("requests.get", side_effect=pages) as mock_get:
+        got = fetch_channel_shipments("e", "p", "THIRAL (THIRAL)", 90)
+
+    assert [(s["order_number"], s["awb_number"], s["freight"], s["cancelled"]) for s in got] == [
+        ("1", "A1", 161.26, False),
+        ("3", None, 161.26, True),
+        ("4", None, None, False),
+        ("5", "A1", 131.76, False),
+    ]
+    params = mock_get.call_args.kwargs["params"]
+    assert params["page"] == 2 and params["from"] < params["to"]
+
+
+def test_fetch_channel_shipments_raises_on_failed_page(mock_token):
+    with patch("requests.get", return_value=_json_resp({}, status=500)):
+        with pytest.raises(RuntimeError):
+            fetch_channel_shipments("e", "p", "THIRAL (THIRAL)", 90)
+
+
+# ── Invoices ────────────────────────────────────────────────────────────
+
+def test_invoice_uses_order_id_and_documented_url():
+    pdf = MagicMock(status_code=200, content=b"%PDF")
+    with patch("requests.post", return_value=_json_resp({"invoice_url": "https://x/i.pdf"})) as mock_post, \
+         patch("requests.get", return_value=pdf):
+        path = _generate_and_download_invoice("t", 1234567890, "402-1234567-1234567")
+
+    assert mock_post.call_args.args[0] == \
+        "https://apiv2.shiprocket.in/v1/external/orders/print/invoice"
+    assert mock_post.call_args.kwargs["json"] == {"ids": [1234567890]}
+    with open(path, "rb") as f:
+        assert f.read() == b"%PDF"
+
+
+def test_invoice_is_not_picked_up_by_the_print_phase():
+    """Phase 3 prints every PDF directly inside a date folder."""
+    path = _generate_and_download_invoice("t", 1, "402-1234567-1234567", dry_run=True)
+    date_folder = os.path.dirname(_generate_and_download_label("t", 1, "402-1", dry_run=True))
+    assert os.path.dirname(path) == os.path.join(date_folder, "invoices")
+
+
+def test_invoice_retries_when_order_not_ready():
+    not_ready = _json_resp({"message": "No pending Shipment Found"}, status=400)
+    ready = _json_resp({"invoice_url": "https://x/i.pdf"})
+    with patch("requests.post", side_effect=[not_ready, ready]) as mock_post, \
+         patch("requests.get", return_value=MagicMock(status_code=200, content=b"x")), \
+         patch("time.sleep") as mock_sleep:
+        assert _generate_and_download_invoice("t", 1, "402-1") is not None
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once()
+
+
+def test_invoice_gives_up_after_repeated_failure():
+    with patch("requests.post", return_value=_json_resp({}, status=400)) as mock_post, \
+         patch("time.sleep"):
+        assert _generate_and_download_invoice("t", 1, "402-1") is None
+        assert mock_post.call_count == 3
 
 
 # ──────────────────────────────────────────────────

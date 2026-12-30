@@ -8,7 +8,7 @@ from requests.auth import HTTPBasicAuth
 
 import config
 from amazon_api import fetch_amazon_all_orders, get_order_items_details, fetch_order_finances
-from shiprocket_api import _get_api_token
+from shiprocket_api import _get_api_token, fetch_channel_shipments
 from logger import get_logger
 from freight_db import FreightDB
 from order_db import OrderDB
@@ -24,18 +24,36 @@ DATA_FILE = "server/dashboard_data.json"
 COSTS_FILE = "product_costs.csv"
 
 def load_product_costs():
+    """Load {sku: cost price} from product_costs.csv.
+
+    Headers are matched ignoring case and spacing, and the cost column may be
+    called "Cost" or "Cost Price": the file is exported by hand from a
+    spreadsheet, and a header mismatch would silently price every product at 0.
+    """
     costs = {}
-    if os.path.exists(COSTS_FILE):
-        with open(COSTS_FILE, mode='r', encoding='utf-8') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                sku = row.get('sku', '').strip()
-                try:
-                    cost = float(row.get('cost_price', 0))
-                    if sku:
-                        costs[sku] = cost
-                except ValueError:
-                    pass
+    if not os.path.exists(COSTS_FILE):
+        return costs
+
+    rows = 0
+    # utf-8-sig: spreadsheet exports often start with a BOM, which would
+    # otherwise become part of the first header name.
+    with open(COSTS_FILE, mode='r', encoding='utf-8-sig') as f:
+        for raw_row in csv.DictReader(f):
+            rows += 1
+            row = {str(k).strip().lower().replace(' ', '_'): v for k, v in raw_row.items()}
+            sku = (row.get('sku') or '').strip()
+            try:
+                cost = float(row.get('cost_price') or row.get('cost'))
+            except (TypeError, ValueError):
+                continue
+            if sku:
+                costs[sku] = cost
+
+    if rows and not costs:
+        logger.warning(
+            f"⚠️ {COSTS_FILE} has {rows} row(s) but no usable costs, so profit will ignore "
+            "product cost. Expected columns: SKU and Cost."
+        )
     return costs
 
 def load_freight_costs():
@@ -192,6 +210,48 @@ def fetch_api_freight_costs(sync_state, db_freight):
 
     logger.info(f"✅ Fetched freight for {fetched}/{len(orders_needing_freight)} orders from Shiprocket API.")
     return api_freight
+
+def _sync_thiral_freight() -> dict:
+    """Record what Shiprocket charged for recent Thiral orders.
+
+    Only some Thiral orders go through Shiprocket, and not all of those are
+    shipped with sync_awb.py, so sync_state.json (which drives
+    fetch_api_freight_costs) cannot tell which ones did. Ask Shiprocket.
+
+    Returns {order_id: freight}. Orders cancelled on Shiprocket map to 0: they
+    were sent another way, and any freight recorded earlier was never billed.
+    Raises if Shiprocket cannot be read.
+    """
+    db = FreightDB()
+    known = db.get_freight_maps()["by_order_id"]
+    shipments = fetch_channel_shipments(
+        os.getenv("SHIPROCKET_EMAIL"), os.getenv("SHIPROCKET_PASSWORD"),
+        config.THIRAL_CHANNEL_NAME, config.THIRAL_FREIGHT_LOOKBACK_DAYS,
+    )
+
+    freight = {}
+    for s in shipments:
+        if s["cancelled"] or not s["awb_number"] or not s["freight"]:
+            continue
+        order_id = config.label_order_id(config.THIRAL_CHANNEL_NAME, s["order_number"])
+        freight[order_id] = s["freight"]
+        db.insert_freight(
+            channel_order_id=order_id, shiprocket_order_id=s["shiprocket_order_id"],
+            awb_number=s["awb_number"], freight_amount=s["freight"],
+            charged_weight=s["charged_weight"], zone=s["zone"], source="api",
+        )
+
+    for s in shipments:
+        order_id = config.label_order_id(config.THIRAL_CHANNEL_NAME, s["order_number"])
+        if s["cancelled"] and order_id not in freight and known.get(order_id):
+            freight[order_id] = 0.0
+            db.insert_freight(
+                channel_order_id=order_id, shiprocket_order_id=s["shiprocket_order_id"],
+                awb_number=None, freight_amount=0.0, source="api",
+            )
+
+    logger.info(f"🚚 Thiral: {sum(1 for v in freight.values() if v)} recent order(s) shipped through Shiprocket.")
+    return freight
 
 def fetch_woocommerce_orders(days_back: int = config.INITIAL_SYNC_DAYS, modified_after: str = None,
                              env_prefix: str = "") -> list:
@@ -673,10 +733,13 @@ def _normalize_amazon_order(order, product_costs, freight_costs, awb_index,
     return canonical
 
 def _normalize_woo_order(order, product_costs, freight_costs, awb_index,
-                         platform_key: str = None, state_prefix: str = None) -> dict:
+                         platform_key: str = None, state_prefix: str = None,
+                         default_ship_cost: float = 0.0) -> dict:
     """Convert a cached WooCommerce order row into the canonical order dict.
 
-    Defaults normalize Liriya; pass platform_key/state_prefix for another store."""
+    Defaults normalize Liriya; pass platform_key/state_prefix for another store.
+    default_ship_cost is assumed when no freight is on record, and the order is
+    then flagged shipping_estimated=True."""
     platform_key = platform_key or config.WOO_PLATFORM_KEY
     state_prefix = state_prefix or config.WOO_STATE_PREFIX
     woo_id = order['order_id']
@@ -702,6 +765,9 @@ def _normalize_woo_order(order, product_costs, freight_costs, awb_index,
         freight_costs, awb_index,
         [woo_id, f"{state_prefix}{woo_id}"]
     )
+    shipping_estimated = not is_cancelled and not ship_cost and default_ship_cost > 0
+    if shipping_estimated:
+        ship_cost = default_ship_cost
 
     if is_cancelled:
         sale_price = 0.0
@@ -745,6 +811,7 @@ def _normalize_woo_order(order, product_costs, freight_costs, awb_index,
         "sku": line_items[0].get("sku") if line_items else "UNKNOWN",
         "product_name": line_items[0].get("name") if line_items else None,
         "fees_estimated": False,
+        "shipping_estimated": shipping_estimated,
         "is_full_refund": False,
         "items": norm_items,
         "num_items": max(len(line_items), 1),
@@ -790,6 +857,11 @@ def sync_data():
             )
         except Exception as e:
             logger.error(f"❌ Thiral WooCommerce fetch failed ({e}). Watermark NOT advanced; rendering from cached data.")
+        try:
+            freight_costs.update(_sync_thiral_freight())
+        except Exception as e:
+            logger.error(f"❌ Thiral freight lookup failed ({e}). Using recorded freight; other orders "
+                         f"assume ₹{config.THIRAL_OFFLINE_COURIER_COST:.0f}.")
     else:
         logger.info("ℹ️  Thiral WooCommerce credentials not set; skipping Thiral sync.")
 
@@ -812,7 +884,8 @@ def sync_data():
     ] + [
         _normalize_woo_order(o, product_costs, freight_costs, awb_index,
                              platform_key=config.THIRAL_PLATFORM_KEY,
-                             state_prefix=config.THIRAL_STATE_PREFIX)
+                             state_prefix=config.THIRAL_STATE_PREFIX,
+                             default_ship_cost=config.THIRAL_OFFLINE_COURIER_COST)
         for o in all_cached_orders if o['platform'] == config.THIRAL_PLATFORM_KEY
     ]
 
@@ -892,7 +965,9 @@ def sync_data():
             "fees_estimated": o["fees_estimated"],
             # "spapi" (Amazon's own estimate) or "flat_rate"; absent when fees
             # are the real posted values.
-            "fee_estimate_source": o.get("fee_estimate_source")
+            "fee_estimate_source": o.get("fee_estimate_source"),
+            # True when shipping_cost is an assumed average, not billed freight.
+            "shipping_estimated": o.get("shipping_estimated", False),
         })
 
     # Combined summary totals

@@ -97,7 +97,7 @@ python print_tool.py list
 - **Centralized Logging**: `logger.py` provides operational logs to console and rotating `logs/agent.log` (10MB max, 5 backups). Prevents duplicate handlers during Uvicorn hot-reloads. Standard `print()` is only retained for structured CLI tables.
 - **Bulk-first, per-order fallback** (`spapi_bulk.py`): the dashboard sync sweeps `finances/v0/financialEvents` once for the delta's date span; only orders the sweep does not cover fall back to the per-order call and its 2s throttle sleep. An order *absent* from a sweep is never treated as zero-fee — Amazon does not post events for roughly the first 48 hours. Fee estimates work the same way: real `ProductFees` estimates when available, else the flat `ESTIMATED_AMAZON_FEE_RATE`, with `fee_estimate_source` (`"spapi"` / `"flat_rate"`) recording which was used. Both paths are behind config flags and degrade to the old behavior when the optional dependency or credentials are missing, so `sync_awb.py` is unaffected.
 
-- **Thiral channel**: a second WooCommerce store with its own REST credentials (`THIRAL_WOOCOMMERCE_*`) and Shiprocket channel. Woo order numbers are only unique per store, so Thiral ids are namespaced `THIRAL_<id>` in `orders_data.db`, label filenames and `sync_state.json` (`config.label_order_id()`); Liriya ids stay un-prefixed for backward compatibility. `--orders` and the UI still take the bare store order number. Dashboard sync for Thiral is skipped until all three credentials are set; its watermark is `woocommerce_thiral`.
+- **Thiral channel**: a second WooCommerce store with its own REST credentials (`THIRAL_WOOCOMMERCE_*`) and Shiprocket channel. Woo order numbers are only unique per store, so Thiral ids are namespaced `THIRAL_<id>` in `orders_data.db`, label filenames and `sync_state.json` (`config.label_order_id()`); Liriya ids stay un-prefixed for backward compatibility. `--orders` and the UI still take the bare store order number. Dashboard sync for Thiral is skipped until all three credentials are set; its watermark is `woocommerce_thiral`. Thiral orders often ship outside Shiprocket (India Post, ST Courier): the dashboard asks Shiprocket which ones it carried and uses that freight, and every other non-cancelled order is charged `THIRAL_OFFLINE_COURIER_COST` and flagged `shipping_estimated`.
 
 ### Dashboard API
 
@@ -139,6 +139,8 @@ Shiprocket orders are matched to Amazon using a regex for Amazon order IDs (`\d{
 | `WOOCOMMERCE_STORE_URL` | WooCommerce base URL (e.g. `https://liriya.com`) |
 | `WOOCOMMERCE_CONSUMER_KEY` / `WOOCOMMERCE_CONSUMER_SECRET` | WooCommerce REST API keys |
 | `THIRAL_WOOCOMMERCE_STORE_URL` / `_CONSUMER_KEY` / `_CONSUMER_SECRET` | Thiral store REST credentials (dashboard sync only) |
+| `THIRAL_OFFLINE_COURIER_COST` | Courier cost assumed for Thiral orders not shipped through Shiprocket (default `70`) |
+| `THIRAL_FREIGHT_LOOKBACK_DAYS` | How far back each dashboard sync re-reads Thiral freight from Shiprocket (default `90`) |
 | `THIRAL_CHANNEL_NAME` / `THIRAL_PLATFORM_KEY` | Shiprocket channel (default `THIRAL (THIRAL)`) / orders-DB platform key (default `THIRAL`) |
 | `STATE_FILE_PATH` | Path to JSON state file (default: `./sync_state.json`) |
 | `DRY_RUN` | Set to `"true"` to preview without making changes |
